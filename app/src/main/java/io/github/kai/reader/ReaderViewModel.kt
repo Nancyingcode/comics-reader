@@ -102,11 +102,21 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         navigate { library.importSource(source, isArchive) }
     }
 
+    internal suspend fun savedWebDavConnections(): List<SavedWebDavConnection> = library.remote.savedWebDavConnections()
+
     internal fun connectWebDav(server: String, rootPath: String, username: String, password: String) {
-        webDavTrail = emptyList()
-        loadWebDav(WebDavBrowser(rootPath.ifBlank { "/" })) {
-            listOf(library.remote.connectWebDav(server, rootPath, username, password))
+        openWebDav(rootPath.ifBlank { "/" }) {
+            library.remote.connectWebDav(server, rootPath, username, password)
         }
+    }
+
+    internal fun reconnectWebDav(location: RemoteLocation) {
+        openWebDav(location.displayPath) { location }
+    }
+
+    private fun openWebDav(path: String, resolveRoot: suspend () -> RemoteLocation) {
+        webDavTrail = emptyList()
+        loadWebDav(WebDavBrowser(path)) { listOf(resolveRoot()) }
     }
 
     internal fun browseWebDav(entry: RemoteDavEntry) {

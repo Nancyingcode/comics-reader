@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -33,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.util.Locale
 
@@ -72,6 +74,59 @@ internal fun RemoteSourceDialog(
                 if (webDav) onConnect(url.trim(), rootPath.trim(), username, password) else onLink(url.trim())
             }) { Text(if (webDav) "连接" else "导入") }
         }, dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } })
+}
+
+@Composable
+internal fun SavedWebDavConnectionsDialog(
+    connections: List<SavedWebDavConnection>?,
+    onDismiss: () -> Unit,
+    onManualConnect: () -> Unit,
+    onReconnect: (RemoteLocation) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("连接 WebDAV") },
+        text = {
+            if (connections == null) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            } else {
+                SavedWebDavConnections(connections, onReconnect)
+            }
+        },
+        confirmButton = { TextButton(onClick = onManualConnect) { Text("手动连接") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+@Composable
+private fun SavedWebDavConnections(
+    connections: List<SavedWebDavConnection>,
+    onReconnect: (RemoteLocation) -> Unit,
+) {
+    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+        item { Text("已保存的连接", style = MaterialTheme.typography.titleSmall) }
+        items(connections, key = { it.location.id }) { connection ->
+            val location = connection.location
+            Row(
+                Modifier.fillMaxWidth().clickable { onReconnect(location) }
+                    .heightIn(min = 48.dp).padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    val url = location.url
+                    val address = url.toString().removeSuffix(url.encodedPath) + location.displayPath
+                    Text(address, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium)
+                    if (connection.username.isNotEmpty()) {
+                        Text(connection.username, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Text("重连", color = MaterialTheme.colorScheme.primary)
+            }
+        }
+    }
 }
 
 @Composable

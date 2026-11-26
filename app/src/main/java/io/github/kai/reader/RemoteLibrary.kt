@@ -30,6 +30,10 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
     private val offlineLocks = Array(32) { Mutex() }
     private val archivePageLocks = Array(32) { Mutex() }
 
+    suspend fun savedWebDavConnections(): List<SavedWebDavConnection> = readOn(Dispatchers.IO) {
+        accounts.savedConnections()
+    }
+
     suspend fun connectWebDav(server: String, rootPath: String, username: String, password: String): RemoteLocation {
         val root = webDavRoot(server, rootPath)
         val name = username.trim()

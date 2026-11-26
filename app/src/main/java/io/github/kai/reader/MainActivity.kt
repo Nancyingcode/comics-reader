@@ -24,6 +24,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -132,14 +133,32 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                         sourceDialog?.let { kind ->
-                            RemoteSourceDialog(kind == "dav", onDismiss = { sourceDialog = null },
-                                onConnect = { url, path, user, password ->
-                                    sourceDialog = null
-                                    reader.connectWebDav(url, path, user, password)
-                                }, onLink = {
-                                    sourceDialog = null
-                                    reader.importHttpsArchive(it)
-                                })
+                            val savedConnections = if (kind == "dav") {
+                                val connections by produceState<List<SavedWebDavConnection>?>(null) {
+                                    value = reader.savedWebDavConnections()
+                                }
+                                connections
+                            } else emptyList()
+                            if (savedConnections == null || savedConnections.isNotEmpty()) {
+                                SavedWebDavConnectionsDialog(
+                                    savedConnections,
+                                    onDismiss = { sourceDialog = null },
+                                    onManualConnect = { sourceDialog = "dav-manual" },
+                                    onReconnect = { location ->
+                                        sourceDialog = null
+                                        reader.reconnectWebDav(location)
+                                    },
+                                )
+                            } else {
+                                RemoteSourceDialog(kind != "link", onDismiss = { sourceDialog = null },
+                                    onConnect = { url, path, user, password ->
+                                        sourceDialog = null
+                                        reader.connectWebDav(url, path, user, password)
+                                    }, onLink = {
+                                        sourceDialog = null
+                                        reader.importHttpsArchive(it)
+                                    })
+                            }
                         }
                         if (clearCacheDialog) AlertDialog(
                             onDismissRequest = { clearCacheDialog = false }, title = { Text("清理阅读缓存") },
