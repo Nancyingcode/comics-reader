@@ -178,7 +178,7 @@ private fun formatBytes(bytes: Long): String = when {
 }
 
 @Composable
-internal fun OperationScreen(operation: LibraryOperation?, onCancel: () -> Unit) {
+internal fun OperationScreen(operation: LibraryOperation?, onCancel: (() -> Unit)?) {
     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
         Column(Modifier.widthIn(max = 420.dp).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -196,7 +196,7 @@ internal fun OperationScreen(operation: LibraryOperation?, onCancel: () -> Unit)
                     Text("已下载 ${formatBytes(bytes)}")
                 }
             }
-            TextButton(onClick = onCancel) { Text("取消") }
+            if (onCancel != null) TextButton(onClick = onCancel) { Text("取消") }
         }
     }
 }

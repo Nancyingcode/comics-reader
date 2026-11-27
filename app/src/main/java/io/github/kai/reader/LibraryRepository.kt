@@ -10,6 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -41,9 +42,12 @@ internal class LibraryRepository private constructor(context: Context) {
         .addMigrations(LIBRARY_MIGRATION_1_2)
         .build()
     private val dao = database.library()
-    private val legacy by lazy { LegacyReading(context.getSharedPreferences("local-reading", 0).all) }
+    private val legacyPreferences = context.getSharedPreferences("local-reading", Context.MODE_PRIVATE)
+    private val legacy by lazy { LegacyReading(legacyPreferences.all) }
 
     private val writes = Mutex()
+    // 删除图书期间不能再发布该书的离线副本，下载本身仍允许其他数据库写入。
+    private val offlineChanges = Mutex()
     private val writeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val books = dao.observeBooks().map { rows -> rows.map(BookSummaryRow::summary) }
 
@@ -67,10 +71,30 @@ internal class LibraryRepository private constructor(context: Context) {
         saveIndex(index, expectedIndexedAt = previous.indexedAt)
     }
 
+    suspend fun deleteBook(bookId: String) = offlineChanges.withLock {
+        writes.withLock {
+            // 书架记录和离线副本分开存储，确认删除后应一并清理，即使界面已退出。
+            withContext(Dispatchers.IO + NonCancellable) {
+                val book = dao.book(bookId) ?: return@withContext
+                if (RemoteLocation.fromId(book.sourceUri) != null) {
+                    for (chapterId in dao.unsharedChapterIds(bookId)) remote.deleteOffline(chapterId)
+                }
+                val isLegacyTree = !book.isArchive && legacy.trees.any { documentKey(it) == book.sourceKey }
+                if (isLegacyTree) {
+                    val saved = legacyPreferences.edit().putBoolean(legacyRemovalKey(book.sourceKey), true).commit()
+                    if (!saved) throw IOException("无法保存书架变更，请重试。")
+                }
+                dao.deleteBook(bookId)
+            }
+        }
+    }
+
     suspend fun restoreLegacyLibrary(): Int = withContext(Dispatchers.IO) {
         var unavailable = 0
         for (tree in legacy.trees) {
-            if (dao.bookForSource(documentKey(tree), isArchive = false) != null) continue
+            val sourceKey = documentKey(tree)
+            if (wasLegacyBookRemoved(sourceKey)) continue
+            if (dao.bookForSource(sourceKey, isArchive = false) != null) continue
             val indexed = try {
                 images.index(Uri.parse(tree), isArchive = false)
             } catch (failure: IOException) {
@@ -84,10 +108,19 @@ internal class LibraryRepository private constructor(context: Context) {
                 continue
             }
             // Keep the old preferences so an unavailable directory can recover on a later import.
-            saveIndex(indexed, onlyIfMissing = true)
+            writes.withLock {
+                database.withTransaction {
+                    if (wasLegacyBookRemoved(sourceKey)) return@withTransaction
+                    if (dao.bookForSource(sourceKey, isArchive = false) != null) return@withTransaction
+                    replaceIndex(indexed, sourceKey, previous = null)
+                }
+            }
         }
         unavailable
     }
+
+    private fun wasLegacyBookRemoved(sourceKey: String): Boolean =
+        legacyPreferences.getBoolean(legacyRemovalKey(sourceKey), false)
 
     suspend fun bookDetails(bookId: String): BookDetails? {
         val index = database.withTransaction { readDetailsIndex(bookId) }
@@ -169,23 +202,24 @@ internal class LibraryRepository private constructor(context: Context) {
         return chapter.copy(pages = chapter.pages.toMutableList().apply { this[position] = sized })
     }
 
-    suspend fun saveOffline(bookId: String, chapterId: String, onProgress: (RemoteDownloadProgress) -> Unit) {
-        val indexed = chapterIndex(bookId, chapterId)
-        if (!indexed.isRemote) return
-        val saved = remote.saveOffline(indexed.readerChapter(), onProgress)
-        val pages = indexedPages(indexed.chapter, saved.pages)
-        writes.withLock {
-            database.withTransaction {
-                val currentBook = dao.book(bookId) ?: return@withTransaction
-                val currentChapter = dao.chapter(bookId, chapterId) ?: return@withTransaction
-                if (currentBook.indexedAt != indexed.book.indexedAt) return@withTransaction
-                if (!currentChapter.canUpdateFrom(indexed.chapter, saved)) return@withTransaction
-                updatePreparedPages(currentBook, currentChapter, pages, saved.sourceVersion)
+    suspend fun saveOffline(bookId: String, chapterId: String, onProgress: (RemoteDownloadProgress) -> Unit) =
+        offlineChanges.withLock {
+            val indexed = chapterIndex(bookId, chapterId)
+            if (!indexed.isRemote) return@withLock
+            val saved = remote.saveOffline(indexed.readerChapter(), onProgress)
+            val pages = indexedPages(indexed.chapter, saved.pages)
+            writes.withLock {
+                database.withTransaction {
+                    val currentBook = dao.book(bookId) ?: return@withTransaction
+                    val currentChapter = dao.chapter(bookId, chapterId) ?: return@withTransaction
+                    if (currentBook.indexedAt != indexed.book.indexedAt) return@withTransaction
+                    if (!currentChapter.canUpdateFrom(indexed.chapter, saved)) return@withTransaction
+                    updatePreparedPages(currentBook, currentChapter, pages, saved.sourceVersion)
+                }
             }
         }
-    }
 
-    suspend fun removeOffline(bookId: String, chapterId: String) {
+    suspend fun removeOffline(bookId: String, chapterId: String) = offlineChanges.withLock {
         val indexed = chapterIndex(bookId, chapterId)
         if (indexed.isRemote) remote.deleteOffline(indexed.chapter.id)
     }
@@ -246,7 +280,6 @@ internal class LibraryRepository private constructor(context: Context) {
 
     private suspend fun saveIndex(
         index: IndexedBook,
-        onlyIfMissing: Boolean = false,
         expectedIndexedAt: Long? = null,
     ): String {
         if (index.chapters.isEmpty()) throw IOException("这个来源没有可阅读的章节。")
@@ -254,7 +287,6 @@ internal class LibraryRepository private constructor(context: Context) {
         return writes.withLock {
             database.withTransaction {
                 val previous = dao.bookForSource(sourceKey, index.isArchive)
-                if (onlyIfMissing && previous != null) return@withTransaction previous.id
                 if (expectedIndexedAt != null && previous?.indexedAt != expectedIndexedAt) {
                     throw IOException("漫画索引已更新，请重试刷新。")
                 }
@@ -267,17 +299,18 @@ internal class LibraryRepository private constructor(context: Context) {
         val bookId = previous?.id ?: index.id
         val content = rebuildChapters(index, bookId, previous)
         val existingProgress = dao.bookProgress(bookId).associateBy(LibraryProgress::chapterKey)
+        val legacyHistory = legacy.takeUnless { wasLegacyBookRemoved(sourceKey) }
         val progress = content.mapNotNull { (chapter, pages) ->
             val saved = existingProgress[chapter.sourceKey]
                 ?: dao.latestProgressForSource(chapter.sourceKey)
-                ?: legacy.progress(bookId, chapter.sourceKey)
+                ?: legacyHistory?.progress(bookId, chapter.sourceKey)
                 ?: return@mapNotNull null
             val pagePosition = pages.indexOfFirst { it.sourceKey == saved.pageKey }
             saved.copy(bookId = bookId, pagePosition = pagePosition.takeIf { it >= 0 } ?: saved.pagePosition)
         }
         val chapters = content.map(IndexedChapter::chapter)
         val newestProgress = progress.maxByOrNull(LibraryProgress::updatedAt)
-        val openedInLegacy = sourceKey == legacy.lastChapterKey &&
+        val openedInLegacy = sourceKey == legacyHistory?.lastChapterKey &&
             (newestProgress?.updatedAt ?: 0) <= LEGACY_LAST_READ_AT
         val legacyChapter = if (openedInLegacy) {
             chapters.firstOrNull { it.sourceKey == sourceKey } ?: chapters.first()
@@ -385,6 +418,8 @@ internal class LibraryRepository private constructor(context: Context) {
 private data class BookDetailsIndex(val book: BookSummary, val chapters: List<ChapterSummaryRow>)
 
 private data class IndexedChapter(val chapter: LibraryChapter, val pages: List<LibraryPage>)
+
+private fun legacyRemovalKey(sourceKey: String): String = "removed-book/$sourceKey"
 
 private data class ChapterIndex(
     val book: LibraryBook,

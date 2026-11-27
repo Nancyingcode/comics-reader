@@ -49,6 +49,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     val libraryLoading: Boolean get() = waitingForBooks || migratingHistory
     val loading: Boolean get() = operation != null
     internal val canRetry: Boolean get() = retryRequest != null
+    internal val canCancelLoading: Boolean get() = navigationAttempt?.request?.canCancel != false
     var currentAnchor: ReadingAnchor? = null
         private set
     var books by mutableStateOf<List<BookSummary>>(emptyList())
@@ -187,6 +188,13 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         navigate { selectedBook = requireBookDetails(bookId) }
     }
 
+    internal fun deleteBook(bookId: String) {
+        navigate("正在删除图书…", retriable = true, canCancel = false) {
+            library.deleteBook(bookId)
+            if (selectedBook?.book?.id == bookId) selectedBook = null
+        }
+    }
+
     internal fun refreshBook(bookId: String) {
         navigate("正在刷新远程漫画…", retriable = true) { progress ->
             library.refreshBook(bookId, progress)
@@ -260,9 +268,10 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private fun navigate(
         label: String = "正在读取漫画…",
         retriable: Boolean = false,
+        canCancel: Boolean = true,
         action: suspend ((RemoteDownloadProgress) -> Unit) -> Unit,
     ) {
-        runNavigation(NavigationRequest(label, retriable, action))
+        runNavigation(NavigationRequest(label, retriable, canCancel, action))
     }
 
     private fun runNavigation(request: NavigationRequest) {
@@ -346,6 +355,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
 
     fun cancelLoading() {
         val active = navigationAttempt
+        if (!canCancelLoading) return
         navigationAttempt = null
         navigationJob?.cancel()
         navigationJob = null
@@ -390,6 +400,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private data class NavigationRequest(
         val label: String,
         val retriable: Boolean,
+        val canCancel: Boolean,
         val action: suspend ((RemoteDownloadProgress) -> Unit) -> Unit,
     )
 

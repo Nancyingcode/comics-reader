@@ -20,6 +20,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -65,6 +66,7 @@ class MainActivity : ComponentActivity() {
             val appearance by display.appearance.collectAsStateWithLifecycle(initialValue = ReaderAppearance())
             var sourceDialog by rememberSaveable { mutableStateOf<String?>(null) }
             var clearCacheDialog by rememberSaveable { mutableStateOf(false) }
+            var bookToDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
             DisposableEffect(covers) { onDispose { covers.shutdown() } }
             MaterialTheme(colorScheme = ReaderColors) {
                 Surface(Modifier.fillMaxSize()) {
@@ -75,7 +77,8 @@ class MainActivity : ComponentActivity() {
                         when {
                             reader.loading -> {
                                 BackHandler { reader.cancelLoading() }
-                                OperationScreen(reader.operation, reader::cancelLoading)
+                                val onCancel = if (reader.canCancelLoading) reader::cancelLoading else null
+                                OperationScreen(reader.operation, onCancel)
                             }
                             chapter != null && details != null -> key(reader.sessionId) {
                                 val session = reader.sessionId
@@ -118,6 +121,7 @@ class MainActivity : ComponentActivity() {
                                     onOffline = { item ->
                                         if (item.isOffline) reader.removeOffline(item.id) else reader.saveOffline(item.id)
                                     },
+                                    onDelete = { bookToDeleteId = details.book.id },
                                 )
                             }
                             else -> ShelfScreen(
@@ -130,6 +134,19 @@ class MainActivity : ComponentActivity() {
                                 onArchive = { archivePicker.launch(arrayOf("*/*")) },
                                 onSelect = reader::selectBook,
                                 onResume = reader::resumeBook,
+                                onDelete = { bookToDeleteId = it },
+                            )
+                        }
+                        val bookToDelete = details?.book?.takeIf { it.id == bookToDeleteId }
+                            ?: reader.books.firstOrNull { it.id == bookToDeleteId }
+                        if (bookToDelete != null) {
+                            DeleteBookDialog(
+                                bookToDelete,
+                                onDismiss = { bookToDeleteId = null },
+                                onDelete = {
+                                    bookToDeleteId = null
+                                    reader.deleteBook(bookToDelete.id)
+                                },
                             )
                         }
                         sourceDialog?.let { kind ->
@@ -192,6 +209,20 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         reader.flushAnchor()
     }
+}
+
+@Composable
+private fun DeleteBookDialog(book: BookSummary, onDismiss: () -> Unit, onDelete: () -> Unit) {
+    val removedData = if (book.isRemote) "阅读进度和此书独有的离线副本" else "阅读进度"
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("删除图书") },
+        text = { Text("“${book.name}”将从书架删除，${removedData}也会清除。原始文件会保留。") },
+        confirmButton = {
+            TextButton(onClick = onDelete) { Text("删除", color = MaterialTheme.colorScheme.error) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
 }
 
 private val ReaderColors = darkColorScheme(

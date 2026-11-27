@@ -213,6 +213,12 @@ internal interface LibraryDao {
     @Query("SELECT * FROM chapters WHERE bookId = :bookId ORDER BY position")
     suspend fun chapters(bookId: String): List<LibraryChapter>
 
+    @Query("""
+        SELECT id FROM chapters AS chapter WHERE bookId = :bookId
+        AND NOT EXISTS(SELECT 1 FROM chapters AS other WHERE other.id = chapter.id AND other.bookId != :bookId)
+    """)
+    suspend fun unsharedChapterIds(bookId: String): List<String>
+
     @Query("SELECT * FROM chapters WHERE bookId = :bookId AND id = :chapterId")
     suspend fun chapter(bookId: String, chapterId: String): LibraryChapter?
 
@@ -251,6 +257,9 @@ internal interface LibraryDao {
 
     @Upsert
     suspend fun putBook(book: LibraryBook)
+
+    @Query("DELETE FROM books WHERE id = :bookId")
+    suspend fun deleteBook(bookId: String)
 
     @Query("UPDATE books SET lastChapterKey = :chapterKey, lastReadAt = :readAt WHERE id = :bookId")
     suspend fun markRead(bookId: String, chapterKey: String, readAt: Long)

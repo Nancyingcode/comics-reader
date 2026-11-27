@@ -1,6 +1,7 @@
 package io.github.kai.reader
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,6 +52,7 @@ internal fun ShelfScreen(
     onClearCache: () -> Unit,
     onSelect: (String) -> Unit,
     onResume: (String) -> Unit,
+    onDelete: (String) -> Unit,
 ) {
     val recent = books.filter { it.lastReadAt != null }.maxByOrNull { it.lastReadAt ?: 0L }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -97,7 +99,11 @@ internal fun ShelfScreen(
             }
             items(books, key = { it.id }) { book ->
                 Column(
-                    Modifier.fillMaxWidth().clickable { onSelect(book.id) },
+                    Modifier.fillMaxWidth().combinedClickable(
+                        onClick = { onSelect(book.id) },
+                        onLongClickLabel = "删除图书",
+                        onLongClick = { onDelete(book.id) },
+                    ),
                     verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
                     BookCover(book, covers, Modifier.fillMaxWidth().aspectRatio(0.72f))
@@ -137,6 +143,7 @@ internal fun BookScreen(
     onChapter: (String, Boolean) -> Unit,
     onRefresh: () -> Unit,
     onOffline: (ChapterSummary) -> Unit,
+    onDelete: () -> Unit,
 ) {
     val book = details.book
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -145,7 +152,10 @@ internal fun BookScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         TextButton(onClick = onBack) { Text("返回书架") }
-                        if (book.isRemote) TextButton(onClick = onRefresh) { Text("刷新") }
+                        Row {
+                            if (book.isRemote) TextButton(onClick = onRefresh) { Text("刷新") }
+                            TextButton(onClick = onDelete) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                        }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         BookCover(book, covers, Modifier.width(112.dp).aspectRatio(0.72f))
