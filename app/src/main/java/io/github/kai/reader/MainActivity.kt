@@ -3,6 +3,7 @@ package io.github.kai.reader
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -10,7 +11,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.areNavigationBarsVisible
+import androidx.compose.foundation.layout.areStatusBarsVisible
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -22,6 +26,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -31,8 +36,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
+
+private const val SYSTEM_BARS_HIDE_DELAY_MS = 3_000L
 
 class MainActivity : ComponentActivity() {
     private val reader by lazy { ViewModelProvider(this)[ReaderViewModel::class.java] }
@@ -81,6 +93,7 @@ class MainActivity : ComponentActivity() {
                                 OperationScreen(reader.operation, onCancel)
                             }
                             chapter != null && details != null -> key(reader.sessionId) {
+                                ReaderSystemBars(window)
                                 val session = reader.sessionId
                                 var showChapters by rememberSaveable { mutableStateOf(false) }
                                 val index = details.chapters.indexOfFirst { it.id == chapter.id }
@@ -209,6 +222,31 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         reader.flushAnchor()
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ReaderSystemBars(window: Window) {
+    val controller = remember(window) { WindowCompat.getInsetsController(window, window.decorView) }
+    val systemBars = WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars()
+    DisposableEffect(controller) {
+        val originalBehavior = controller.systemBarsBehavior
+        // 从边缘唤出的系统栏需要参与 safeDrawing，避免盖住漫画。
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+        controller.hide(systemBars)
+        onDispose {
+            controller.systemBarsBehavior = originalBehavior
+            controller.show(systemBars)
+        }
+    }
+    val hasFocus = LocalWindowInfo.current.isWindowFocused
+    val barsVisible = WindowInsets.areStatusBarsVisible || WindowInsets.areNavigationBarsVisible
+    LaunchedEffect(controller, hasFocus, barsVisible) {
+        if (hasFocus && barsVisible) {
+            delay(SYSTEM_BARS_HIDE_DELAY_MS)
+            controller.hide(systemBars)
+        }
     }
 }
 

@@ -3,12 +3,10 @@ package io.github.kai.reader
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -67,46 +65,40 @@ internal fun ChapterProgressPanel(
         "第 $page / ${layout.pageCount} 页"
     }
 
-    Box(modifier) {
-        Surface(
-            color = PanelColor,
-            contentColor = PanelContentColor,
-            shape = RoundedCornerShape(16.dp),
-            shadowElevation = 3.dp,
-        ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-                Slider(
-                    value = progress,
-                    onValueChange = { dragProgress = it },
-                    onValueChangeFinished = {
-                        dragProgress?.let { onSeek(it.toDouble()) }
-                        dragProgress = null
-                    },
-                    enabled = canSeek,
-                    thumb = { ProgressThumb(canSeek) },
-                    track = { DottedProgressTrack(it.value) },
-                    modifier = Modifier.fillMaxWidth().semantics {
-                        contentDescription = "章节进度"
-                        stateDescription = label
-                    },
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    ProgressAction(R.drawable.ic_reader_chapter_start, "跳到章首", enabled = canSeek) { onSeek(0.0) }
-                    ProgressAction(R.drawable.ic_reader_quality, "画质", onClick = onAppearance)
-                    ProgressAction(R.drawable.ic_reader_save_progress, "保存阅读进度", onClick = onSaveProgress)
-                    ProgressAction(R.drawable.ic_reader_chapter_list, "目录", onClick = onChapterList)
-                    ProgressAction(R.drawable.ic_reader_chapter_end, "跳到章尾", enabled = canSeek) { onSeek(1.0) }
-                }
-            }
-        }
-        if (dragProgress != null) {
-            Surface(
-                modifier = Modifier.align(Alignment.TopCenter).offset(y = (-32).dp),
-                color = PanelColor,
-                contentColor = PanelContentColor,
-                shape = RoundedCornerShape(8.dp),
-            ) {
-                Text(label, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelLarge)
+    Surface(
+        modifier = modifier,
+        color = PanelColor,
+        contentColor = PanelContentColor,
+        shape = RoundedCornerShape(16.dp),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+            Text(
+                label,
+                modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 4.dp),
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+            )
+            Slider(
+                value = progress,
+                onValueChange = { dragProgress = it },
+                onValueChangeFinished = {
+                    dragProgress?.let { onSeek(it.toDouble()) }
+                    dragProgress = null
+                },
+                enabled = canSeek,
+                thumb = { ProgressThumb(canSeek) },
+                track = { DottedProgressTrack(it.value) },
+                modifier = Modifier.fillMaxWidth().semantics {
+                    contentDescription = "章节进度"
+                    stateDescription = label
+                },
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                ProgressAction(R.drawable.ic_reader_chapter_start, "跳到章首", enabled = canSeek) { onSeek(0.0) }
+                ProgressAction(R.drawable.ic_reader_quality, "画质", onClick = onAppearance)
+                ProgressAction(R.drawable.ic_reader_save_progress, "保存阅读进度", onClick = onSaveProgress)
+                ProgressAction(R.drawable.ic_reader_chapter_list, "目录", onClick = onChapterList)
+                ProgressAction(R.drawable.ic_reader_chapter_end, "跳到章尾", enabled = canSeek) { onSeek(1.0) }
             }
         }
     }

@@ -17,11 +17,24 @@ class ReaderLayoutTest {
         }
         val measured = ReaderLayout(pages, 960, 1600)
         val interior = original.atAnchor(ReadingAnchor("page-18", 0.375))
-        val restored = measured.restoreViewport(interior, null, measuringRemotePages = true)
+        val restored = measured.restoreViewport(interior, null)
         assertEquals(interior.anchor, restored.anchor)
-        val end = measured.restoreViewport(original.atProgress(1.0), null, measuringRemotePages = true)
+        val end = measured.restoreViewport(original.atProgress(1.0), null)
         assertEquals(measured.atProgress(1.0), end)
         assertEquals("page-42", end.anchor.pageId)
+    }
+
+    @Test
+    fun resizingTheViewportPreservesTheReadingAnchorAndTheChapterEnd() {
+        val page = ReaderPage("long", "long.png", width = 1000, height = 4500)
+        val fullscreen = ReaderLayout(listOf(page), 1000, 1600)
+        val withControls = ReaderLayout(listOf(page), 1000, 1360)
+        val interior = fullscreen.atAnchor(ReadingAnchor(page.id, 0.375))
+
+        assertEquals(interior.anchor, withControls.restoreViewport(interior, null).anchor)
+        val resizedEnd = withControls.restoreViewport(fullscreen.atProgress(1.0), null)
+        assertEquals(withControls.atProgress(1.0), resizedEnd)
+        assertEquals(fullscreen.atProgress(1.0), fullscreen.restoreViewport(resizedEnd, null))
     }
 
     @Test
@@ -31,7 +44,7 @@ class ReaderLayoutTest {
         val initial = ReaderLayout(listOf(estimated, visible), 960, 1600)
         val updated = ReaderLayout(listOf(estimated.copy(height = 4500), visible), 960, 1600)
         val previous = initial.atAnchor(ReadingAnchor(visible.id, 0.375))
-        val current = updated.restoreViewport(previous, null, measuringRemotePages = true)
+        val current = updated.restoreViewport(previous, null)
 
         assertNotEquals(previous.stripIndex, current.stripIndex)
         assertEquals(initial.strip(previous.stripIndex), updated.strip(current.stripIndex))
