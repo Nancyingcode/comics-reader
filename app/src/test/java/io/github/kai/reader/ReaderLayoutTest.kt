@@ -2,6 +2,7 @@ package io.github.kai.reader
 
 import kotlin.math.roundToLong
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -21,6 +22,21 @@ class ReaderLayoutTest {
         val end = measured.restoreViewport(original.atProgress(1.0), null, measuringRemotePages = true)
         assertEquals(measured.atProgress(1.0), end)
         assertEquals("page-42", end.anchor.pageId)
+    }
+
+    @Test
+    fun measuringANeighborKeepsTheVisibleStripsIdentities() {
+        val estimated = ReaderPage("neighbor", "1.png", 960, 1600)
+        val visible = ReaderPage("visible", "2.png", 960, 3800)
+        val initial = ReaderLayout(listOf(estimated, visible), 960, 1600)
+        val updated = ReaderLayout(listOf(estimated.copy(height = 4500), visible), 960, 1600)
+        val previous = initial.atAnchor(ReadingAnchor(visible.id, 0.375))
+        val current = updated.restoreViewport(previous, null, measuringRemotePages = true)
+
+        assertNotEquals(previous.stripIndex, current.stripIndex)
+        assertEquals(initial.strip(previous.stripIndex), updated.strip(current.stripIndex))
+        assertEquals(initial.stripKey(previous.stripIndex), updated.stripKey(current.stripIndex))
+        assertEquals(updated.stripCount, (0 until updated.stripCount).map(updated::stripKey).toSet().size)
     }
 
     @Test

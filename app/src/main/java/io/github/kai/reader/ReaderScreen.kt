@@ -191,39 +191,39 @@ internal fun ReaderScreen(
             }
             PagePreviewLoader(viewport, images, previews)
             val allowInference = if (canEnhance) rememberSuperResolutionPermission(viewport) else null
-            key(viewport) {
-                val recentStrips = remember(images) {
-                    object : LruCache<ReaderStrip, Bitmap>(RECENT_STRIP_BYTES) {
-                        override fun sizeOf(key: ReaderStrip, value: Bitmap) = value.allocationByteCount
-                    }
+            val recentStrips = remember(chapter.id, images, width) {
+                object : LruCache<ReaderStrip, Bitmap>(RECENT_STRIP_BYTES) {
+                    override fun sizeOf(key: ReaderStrip, value: Bitmap) = value.allocationByteCount
                 }
-                LazyColumn(
-                    state = viewport.listState,
-                    modifier = Modifier.fillMaxSize().pointerInput(Unit) {
-                        detectTapGestures { controlsVisible = !controlsVisible }
-                    },
-                ) {
-                    items(viewport.layout.stripCount) { index ->
-                        val strip = remember(index) { viewport.layout.strip(index) }
-                        val source = chapter.pages[strip.pageNumber - 1]
-                        val reload = { persistAnchor(); onReloadChapter() }
-                        if (source.width <= 0 && measured[source.id] == null) {
-                            Box(Modifier.fillMaxWidth().stripHeight(strip.heightPx), contentAlignment = Alignment.Center) {
-                                val failure = failures[source.id]
-                                if (failure == null) CircularProgressIndicator() else {
-                                    PageRetry(failure, onRetry = { failures.remove(source.id) }, onReload = reload)
-                                }
+            }
+            LazyColumn(
+                state = viewport.listState,
+                modifier = Modifier.fillMaxSize().pointerInput(Unit) {
+                    detectTapGestures { controlsVisible = !controlsVisible }
+                },
+            ) {
+                val layout = viewport.layout
+                // 补齐邻页尺寸会改变下标，已显示的图块应继续使用现有位图。
+                items(layout.stripCount, key = layout::stripKey) { index ->
+                    val strip = remember(layout, index) { layout.strip(index) }
+                    val source = chapter.pages[strip.pageNumber - 1]
+                    val reload = { persistAnchor(); onReloadChapter() }
+                    if (source.width <= 0 && measured[source.id] == null) {
+                        Box(Modifier.fillMaxWidth().stripHeight(strip.heightPx), contentAlignment = Alignment.Center) {
+                            val failure = failures[source.id]
+                            if (failure == null) CircularProgressIndicator() else {
+                                PageRetry(failure, onRetry = { failures.remove(source.id) }, onReload = reload)
                             }
-                        } else {
-                            val visibleRows by remember(viewport, index) {
-                                derivedStateOf { viewport.enhancementRows(index) }
-                            }
-                            MangaStrip(
-                                strip, width, images, previews[strip.page.id], recentStrips, filter,
-                                enhancement, if (canEnhance) visibleRows else null,
-                                allowInference = allowInference?.value == true, onReload = reload,
-                            )
                         }
+                    } else {
+                        val visibleRows by remember(viewport, index) {
+                            derivedStateOf { viewport.enhancementRows(index) }
+                        }
+                        MangaStrip(
+                            strip, width, images, previews[strip.page.id], recentStrips, filter,
+                            enhancement, if (canEnhance) visibleRows else null,
+                            allowInference = allowInference?.value == true, onReload = reload,
+                        )
                     }
                 }
             }

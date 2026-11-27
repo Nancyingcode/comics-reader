@@ -71,6 +71,11 @@ internal class ReaderLayout(
     val stripCount = spans.last().let { it.firstStrip + it.stripCount }
     val scrollablePx = spans.last().let { (it.startPx + it.heightPx - viewportHeightPx).coerceAtLeast(0) }
 
+    fun stripKey(index: Int): String {
+        val span = pageAtStrip(index)
+        return "${span.page.id}:${span.sourceEdge(index - span.firstStrip)}"
+    }
+
     fun strip(index: Int): ReaderStrip {
         val span = pageAtStrip(index)
         val stripInPage = index - span.firstStrip
