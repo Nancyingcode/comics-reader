@@ -1,7 +1,6 @@
 package io.github.kai.reader
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,20 +15,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -40,88 +33,12 @@ import androidx.compose.ui.unit.dp
 import coil3.ImageLoader
 import kotlin.math.roundToInt
 
-@Composable
-internal fun ShelfScreen(
-    books: List<BookSummary>,
-    loading: Boolean,
-    covers: ImageLoader,
-    onDirectory: () -> Unit,
-    onArchive: () -> Unit,
-    onWebDav: () -> Unit,
-    onHttps: () -> Unit,
-    onClearCache: () -> Unit,
-    onSelect: (String) -> Unit,
-    onResume: (String) -> Unit,
-    onDelete: (String) -> Unit,
-) {
-    val recent = books.filter { it.lastReadAt != null }.maxByOrNull { it.lastReadAt ?: 0L }
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        LazyVerticalGrid(
-            columns = GridCells.Adaptive(140.dp),
-            modifier = Modifier.widthIn(max = 1000.dp).fillMaxSize(),
-            contentPadding = PaddingValues(20.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
-        ) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("我的书架", style = MaterialTheme.typography.headlineLarge)
-                        TextButton(onClick = onClearCache) { Text("清理阅读缓存") }
-                    }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Button(onClick = onDirectory) { Text("导入目录") }
-                        OutlinedButton(onClick = onArchive) { Text("导入压缩包") }
-                        OutlinedButton(onClick = onWebDav) { Text("连接 WebDAV") }
-                        OutlinedButton(onClick = onHttps) { Text("HTTPS 直链") }
-                    }
-                    if (books.isEmpty()) {
-                        val message = if (loading) "正在读取书架…" else "导入本地漫画，或从远程书库添加作品。"
-                        Text(message, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
-            if (recent != null) item(span = { GridItemSpan(maxLineSpan) }) {
-                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp)) {
-                    Row(
-                        Modifier.padding(16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(recent.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            ReadingCaption(recent)
-                        }
-                        Button(onClick = { onResume(recent.id) }) { Text("继续阅读") }
-                    }
-                }
-            }
-            items(books, key = { it.id }) { book ->
-                Column(
-                    Modifier.fillMaxWidth().combinedClickable(
-                        onClick = { onSelect(book.id) },
-                        onLongClickLabel = "删除图书",
-                        onLongClick = { onDelete(book.id) },
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    BookCover(book, covers, Modifier.fillMaxWidth().aspectRatio(0.72f))
-                    Text(book.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    MutedText(book.pageCaption())
-                    ReadingCaption(book)
-                }
-            }
-        }
-    }
-}
-
 private fun BookSummary.pageCaption(): String = if (unindexedChapterCount == 0) {
     "$chapterCount 章 · $pageCount 页"
 } else "$chapterCount 章 · $unindexedChapterCount 章页数待统计"
 
 @Composable
-private fun ReadingCaption(book: BookSummary) {
+internal fun ReadingCaption(book: BookSummary) {
     val chapter = book.lastChapterName ?: return
     val page = book.lastPageNumber?.let { " · 第 $it 页" }.orEmpty()
     val offset = book.lastPageFraction?.takeIf { it > 0.0 }?.let { " · 页内 ${(it * 100).roundToInt()}%" }.orEmpty()
@@ -143,6 +60,9 @@ internal fun BookScreen(
     onChapter: (String, Boolean) -> Unit,
     onRefresh: () -> Unit,
     onOffline: (ChapterSummary) -> Unit,
+    onFavorite: () -> Unit,
+    onOrganize: () -> Unit,
+    editing: Boolean,
     onDelete: () -> Unit,
 ) {
     val book = details.book
@@ -151,7 +71,7 @@ internal fun BookScreen(
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        TextButton(onClick = onBack) { Text("返回书架") }
+                        TextButton(onClick = onBack) { Text("返回") }
                         Row {
                             if (book.isRemote) TextButton(onClick = onRefresh) { Text("刷新") }
                             TextButton(onClick = onDelete) { Text("删除", color = MaterialTheme.colorScheme.error) }
@@ -165,11 +85,15 @@ internal fun BookScreen(
                             ReadingCaption(book)
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = onResume) { Text(if (book.lastReadAt == null) "开始阅读" else "继续阅读") }
                         if (book.lastReadAt != null) TextButton(onClick = {
                             details.chapters.firstOrNull()?.let { onChapter(it.id, true) }
                         }) { Text("从头阅读") }
+                        OutlinedButton(onClick = onFavorite, enabled = !editing) {
+                            Text(if (book.isFavorite) "取消收藏" else "收藏")
+                        }
+                        OutlinedButton(onClick = onOrganize, enabled = !editing) { Text("加入书架") }
                     }
                     Text("章节", modifier = Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleLarge)
                 }

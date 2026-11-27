@@ -48,7 +48,6 @@ import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
@@ -164,7 +163,7 @@ internal fun ReaderScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize().background(Color.Black)) {
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
         val panelViewport = position.viewport
         if (controlsVisible) {
             val atChapterEnd by remember(panelViewport) {
@@ -555,7 +554,7 @@ private fun pageReadFailure(failure: Exception) = PageReadFailure(
 @Composable
 private fun PageRetry(failure: PageReadFailure, onRetry: () -> Unit, onReload: () -> Unit) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(failure.message, color = Color.White)
+        Text(failure.message, color = MaterialTheme.colorScheme.onSurface)
         if (failure.chapterChanged) {
             TextButton(onClick = onReload) { Text("重新打开章节") }
         } else {

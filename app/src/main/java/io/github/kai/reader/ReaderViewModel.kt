@@ -54,6 +54,10 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         private set
     var books by mutableStateOf<List<BookSummary>>(emptyList())
         private set
+    internal var bookshelves by mutableStateOf<List<Bookshelf>?>(null)
+        private set
+    internal var editingLibrary by mutableStateOf(false)
+        private set
     var selectedBook by mutableStateOf<BookDetails?>(null)
         private set
     internal var operation by mutableStateOf<LibraryOperation?>(null)
@@ -80,6 +84,17 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                 showError("无法读取本地书库。")
             } finally {
                 waitingForBooks = false
+            }
+        }
+        viewModelScope.launch {
+            try {
+                library.bookshelves.collect { bookshelves = it }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                logLibraryError(failure)
+                bookshelves = emptyList()
+                showError("无法读取我的书架。")
             }
         }
         viewModelScope.launch {
@@ -186,6 +201,44 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectBook(bookId: String) {
         navigate { selectedBook = requireBookDetails(bookId) }
+    }
+
+    internal fun setFavorite(book: BookSummary) = editLibrary {
+        library.setFavorite(book.id, isFavorite = !book.isFavorite)
+    }
+
+    internal fun createBookshelf(name: String, onSaved: () -> Unit) = editLibrary(onSaved) {
+        library.createBookshelf(name)
+    }
+
+    internal fun renameBookshelf(shelfId: Long, name: String, onSaved: () -> Unit) = editLibrary(onSaved) {
+        library.renameBookshelf(shelfId, name)
+    }
+
+    internal fun deleteBookshelf(shelfId: Long, onSaved: () -> Unit) = editLibrary(onSaved) {
+        library.deleteBookshelf(shelfId)
+    }
+
+    internal fun organizeBook(bookId: String, shelfIds: List<Long>, newShelfName: String?, onSaved: () -> Unit) =
+        editLibrary(onSaved) { library.organizeBook(bookId, shelfIds, newShelfName) }
+
+    private fun editLibrary(onSaved: () -> Unit = {}, action: suspend () -> Unit) {
+        if (editingLibrary) return
+        editingLibrary = true
+        viewModelScope.launch {
+            try {
+                action()
+                onSaved()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                logLibraryError(failure)
+                retryRequest = null
+                showError((failure as? IOException)?.message ?: "无法保存书架变更，请重试。")
+            } finally {
+                editingLibrary = false
+            }
+        }
     }
 
     internal fun deleteBook(bookId: String) {
@@ -348,7 +401,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         finishReading()
     }
 
-    fun backToShelf() {
+    fun backToLibrary() {
         closeReader()
         selectedBook = null
     }
