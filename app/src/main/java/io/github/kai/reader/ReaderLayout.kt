@@ -114,9 +114,9 @@ internal class ReaderLayout(
     fun atProgress(progress: Double): ReaderLocation =
         atPixels((progress.unitFraction() * scrollablePx).roundToLong())
 
-    fun restoreViewport(previous: ReaderLocation?, initial: ReadingAnchor?, measuringRemotePages: Boolean): ReaderLocation {
-        // 动态补齐最后一页尺寸时仍须贴住章底。阅读途中的落点始终以页 ID 和页内位置为准。
-        if (measuringRemotePages && previous?.progress == 1.0) return atProgress(1.0)
+    fun restoreViewport(previous: ReaderLocation?, initial: ReadingAnchor?): ReaderLocation {
+        // 工具栏收放或补齐页面尺寸会改变可滚动范围，原先停在章尾时仍须显示最后一行。
+        if (previous?.progress == 1.0) return atProgress(1.0)
         return atAnchor(previous?.anchor ?: initial)
     }
 
