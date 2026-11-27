@@ -90,6 +90,7 @@ class MainActivity : ComponentActivity() {
                                     images = reader.images,
                                     initialAnchor = reader.currentAnchor,
                                     onAnchor = { reader.reportAnchor(session, it) },
+                                    onSaveAnchor = reader::flushAnchor,
                                     onChapterList = { showChapters = true },
                                     onNextChapter = next?.let { { reader.openChapter(it.id, fromStart = true) } },
                                     onReloadChapter = { reader.reopenChapter(chapter.id) },

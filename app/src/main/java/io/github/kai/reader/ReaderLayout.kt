@@ -68,6 +68,7 @@ internal class ReaderLayout(
         }
     }
     private val spansById = spans.associateBy { it.page.id }
+    val pageCount: Int get() = spans.size
     val stripCount = spans.last().let { it.firstStrip + it.stripCount }
     val scrollablePx = spans.last().let { (it.startPx + it.heightPx - viewportHeightPx).coerceAtLeast(0) }
 

@@ -3,6 +3,7 @@ package io.github.kai.reader
 import android.graphics.Bitmap
 import android.os.SystemClock
 import android.util.LruCache
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -22,7 +23,6 @@ import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -56,6 +56,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
@@ -70,7 +73,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -88,6 +90,7 @@ internal fun ReaderScreen(
     images: LocalImages,
     initialAnchor: ReadingAnchor?,
     onAnchor: (ReadingAnchor) -> Unit,
+    onSaveAnchor: () -> Unit,
     onChapterList: () -> Unit,
     onNextChapter: (() -> Unit)?,
     onReloadChapter: () -> Unit,
@@ -128,7 +131,15 @@ internal fun ReaderScreen(
     val previews = remember(chapter.id, images) { mutableStateMapOf<String, ImageBitmap>() }
     val measured = remember(chapter.pages) { mutableStateMapOf<String, ReaderPage>() }
     val failures = remember(chapter.pages) { mutableStateMapOf<String, PageReadFailure>() }
-    val missingSizes = remember(chapter.pages) { chapter.pages.count { it.width <= 0 || it.height <= 0 } }
+    val missingSizes = remember(chapter.pages) { chapter.pages.count { !it.hasDimensions } }
+    val hideControlsOnScroll = remember(chapter.id) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y != 0f) controlsVisible = false
+                return Offset.Zero
+            }
+        }
+    }
 
     BackHandler(onBack = close)
     DisposableEffect(lifecycle, position) {
@@ -146,19 +157,24 @@ internal fun ReaderScreen(
         val width = constraints.maxWidth
         val height = constraints.maxHeight
         if (width > 0 && height > 0) {
-            val pages by remember(chapter.pages, width, height) { derivedStateOf {
-                if (missingSizes == 0) chapter.pages else chapter.pages.map { page ->
-                    if (page.width > 0 && page.height > 0) page
-                    else measured[page.id] ?: page.copy(width = width, height = height)
-                }
-            } }
-            val viewport = remember(pages, width, height) {
+            val resolvedPages = measured.toMap()
+            // Changing the list state during a drag or fling would interrupt it when remote sizes arrive.
+            val appliedSizes = position.viewport?.takeIf { current ->
+                val sameViewportSize = current.layout.widthPx == width && current.layout.viewportHeightPx == height
+                val hasNewSizes = current.measuredPages != resolvedPages
+                sameViewportSize && hasNewSizes && current.isMoving
+            }?.measuredPages ?: resolvedPages
+            val viewport = remember(chapter.pages, appliedSizes, width, height) {
                 val previous = Snapshot.withoutReadObservation { position.viewport?.location() }
+                val pages = if (missingSizes == 0) chapter.pages else chapter.pages.map { page ->
+                    if (page.hasDimensions) page else appliedSizes[page.id] ?: page.copy(width = width, height = height)
+                }
                 val layout = ReaderLayout(pages, width, height)
                 val start = layout.restoreViewport(previous, initialAnchor, measuringRemotePages = missingSizes > 0)
-                ReaderViewport(layout, start)
+                ReaderViewport(layout, start, appliedSizes)
             }
             SideEffect { position.viewport = viewport }
+            val currentViewport by rememberUpdatedState(viewport)
             LaunchedEffect(viewport) {
                 snapshotFlow { viewport.location() }.collect { location ->
                     val isCurrentViewport = position.viewport === viewport
@@ -166,16 +182,16 @@ internal fun ReaderScreen(
                 }
             }
 
-            val pageBasedSeek = missingSizes > measured.size
-            if (pageBasedSeek) {
+            if (missingSizes > resolvedPages.size) {
                 val nearby by remember(viewport) { derivedStateOf { viewport.nearbyPageIndexes(chapter.pages.size) } }
                 val candidates = nearby.map { chapter.pages[it] }
                 // 先取得目标页尺寸，再预取邻页，避免网络慢时邻页占满可用连接。
                 val focus = candidates.firstOrNull()
-                val requested = if (focus != null && focus.width <= 0 && measured[focus.id] == null &&
-                    failures[focus.id] == null) listOf(focus) else candidates
+                fun needsMeasurement(page: ReaderPage) =
+                    !page.hasDimensions && page.id !in resolvedPages && page.id !in failures
+                val requested = if (focus != null && needsMeasurement(focus)) listOf(focus) else candidates
                 for (page in requested) {
-                    if (page.width > 0 || measured.containsKey(page.id) || failures.containsKey(page.id)) continue
+                    if (!needsMeasurement(page)) continue
                     key(page.id) {
                         LaunchedEffect(images, page) {
                             try {
@@ -198,9 +214,17 @@ internal fun ReaderScreen(
             }
             LazyColumn(
                 state = viewport.listState,
-                modifier = Modifier.fillMaxSize().pointerInput(Unit) {
-                    detectTapGestures { controlsVisible = !controlsVisible }
-                },
+                modifier = Modifier.fillMaxSize()
+                    .nestedScroll(hideControlsOnScroll)
+                    .pointerInput(chapter.id) {
+                        var tapStartedAtRest = false
+                        detectTapGestures(
+                            onPress = { tapStartedAtRest = !currentViewport.isMoving },
+                            onTap = {
+                                if (tapStartedAtRest && !currentViewport.isMoving) controlsVisible = !controlsVisible
+                            },
+                        )
+                    },
             ) {
                 val layout = viewport.layout
                 // 补齐邻页尺寸会改变下标，已显示的图块应继续使用现有位图。
@@ -208,7 +232,7 @@ internal fun ReaderScreen(
                     val strip = remember(layout, index) { layout.strip(index) }
                     val source = chapter.pages[strip.pageNumber - 1]
                     val reload = { persistAnchor(); onReloadChapter() }
-                    if (source.width <= 0 && measured[source.id] == null) {
+                    if (!source.hasDimensions && source.id !in appliedSizes) {
                         Box(Modifier.fillMaxWidth().stripHeight(strip.heightPx), contentAlignment = Alignment.Center) {
                             val failure = failures[source.id]
                             if (failure == null) CircularProgressIndicator() else {
@@ -231,28 +255,39 @@ internal fun ReaderScreen(
                 ReaderHeader(
                     name = chapter.name,
                     onClose = close,
-                    onAppearance = { editingAppearance = true },
-                    onChapterList = {
-                        persistAnchor()
-                        onChapterList()
-                    },
                     modifier = Modifier.align(Alignment.TopCenter),
                 )
-            }
-            val atChapterEnd by remember(viewport) {
-                derivedStateOf {
-                    viewport.listState.layoutInfo.visibleItemsInfo.isNotEmpty() &&
-                        !viewport.listState.canScrollForward
+                val atChapterEnd by remember(viewport) {
+                    derivedStateOf {
+                        viewport.listState.layoutInfo.visibleItemsInfo.isNotEmpty() &&
+                            !viewport.listState.canScrollForward
+                    }
                 }
-            }
-            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
-                if (atChapterEnd && onNextChapter != null) {
-                    FilledTonalButton(
-                        onClick = { persistAnchor(); onNextChapter() },
-                        modifier = Modifier.align(Alignment.End).padding(horizontal = 12.dp),
-                    ) { Text("下一章") }
+                val scrollScope = rememberCoroutineScope()
+                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+                    if (atChapterEnd && onNextChapter != null) {
+                        FilledTonalButton(
+                            onClick = { persistAnchor(); onNextChapter() },
+                            modifier = Modifier.align(Alignment.End).padding(horizontal = 12.dp),
+                        ) { Text("下一章") }
+                    }
+                    ChapterProgressPanel(
+                        layout = viewport.layout,
+                        current = viewport.location(),
+                        onSeek = { progress -> viewport.seek(viewport.layout.atProgress(progress), scrollScope) },
+                        onAppearance = { editingAppearance = true },
+                        onSaveProgress = {
+                            persistAnchor()
+                            onSaveAnchor()
+                            Toast.makeText(context, "已记录当前位置", Toast.LENGTH_SHORT).show()
+                        },
+                        onChapterList = {
+                            persistAnchor()
+                            onChapterList()
+                        },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
                 }
-                if (controlsVisible) ChapterSlider(viewport, chapter.pages, pageBasedSeek, Modifier.fillMaxWidth())
             }
         }
     }
@@ -308,8 +343,14 @@ private class ReadingPosition(private val initialAnchor: ReadingAnchor) {
     fun anchor(): ReadingAnchor = viewport?.location()?.anchor ?: initialAnchor
 }
 
+private val ReaderPage.hasDimensions: Boolean get() = width > 0 && height > 0
+
 @OptIn(ExperimentalFoundationApi::class)
-private class ReaderViewport(val layout: ReaderLayout, private val initialLocation: ReaderLocation) {
+private class ReaderViewport(
+    val layout: ReaderLayout,
+    private val initialLocation: ReaderLocation,
+    val measuredPages: Map<String, ReaderPage>,
+) {
     val listState = LazyListState(
         cacheWindow = LazyLayoutCacheWindow(0.5f, 0.25f),
         firstVisibleItemIndex = initialLocation.stripIndex,
@@ -317,7 +358,7 @@ private class ReaderViewport(val layout: ReaderLayout, private val initialLocati
     )
     private var pendingSeek by mutableStateOf<Seek?>(null)
     private var seekRevision by mutableIntStateOf(0)
-    private val isMoving: Boolean get() = pendingSeek != null || listState.isScrollInProgress
+    val isMoving: Boolean get() = pendingSeek != null || listState.isScrollInProgress
 
     fun location(): ReaderLocation {
         pendingSeek?.let { return it.target }
@@ -384,8 +425,6 @@ private class ReaderViewport(val layout: ReaderLayout, private val initialLocati
 private fun ReaderHeader(
     name: String,
     onClose: () -> Unit,
-    onAppearance: () -> Unit,
-    onChapterList: () -> Unit,
     modifier: Modifier,
 ) {
     Surface(modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)) {
@@ -397,53 +436,6 @@ private fun ReaderHeader(
                 style = MaterialTheme.typography.titleMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-            )
-            TextButton(onClick = onAppearance) { Text("画质") }
-            TextButton(onClick = onChapterList) { Text("目录") }
-        }
-    }
-}
-
-@Composable
-private fun ChapterSlider(viewport: ReaderViewport, pages: List<ReaderPage>, pageBasedSeek: Boolean, modifier: Modifier) {
-    val pageCount = pages.size
-    val byPage = pageBasedSeek && pageCount > 1
-    val scrollScope = rememberCoroutineScope()
-    var dragProgress by remember { mutableStateOf<Float?>(null) }
-    val current = viewport.location()
-    fun target(value: Float): ReaderLocation {
-        if (!byPage || value == 1f) return viewport.layout.atProgress(value.toDouble())
-        val index = (value * pages.lastIndex).roundToInt().coerceIn(pages.indices)
-        return viewport.layout.atAnchor(ReadingAnchor(pages[index].id, 0.0))
-    }
-    val preview = dragProgress?.let(::target) ?: current
-    val canSeek = viewport.layout.scrollablePx > 0
-    val progress = dragProgress ?: if (byPage && current.progress < 1.0) {
-        (current.pageNumber - 1).toFloat() / pages.lastIndex
-    } else current.progress.toFloat()
-    val page = if (byPage && dragProgress != null) (progress * pages.lastIndex).roundToInt() + 1
-        else if (preview.progress == 1.0) pageCount else preview.pageNumber
-    val label = if (pageCount == 1 && canSeek) {
-        "本章 ${(progress * 100).roundToInt()}%"
-    } else {
-        "第 $page / $pageCount 页"
-    }
-
-    Surface(modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)) {
-        Column(
-            Modifier.padding(start = 20.dp, top = 8.dp, end = 20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Text(label, style = MaterialTheme.typography.labelLarge)
-            Slider(
-                value = progress,
-                onValueChange = { dragProgress = it },
-                onValueChangeFinished = {
-                    dragProgress?.let { viewport.seek(target(it), scrollScope) }
-                    dragProgress = null
-                },
-                enabled = canSeek,
-                modifier = Modifier.fillMaxWidth().semantics { contentDescription = "章节进度" },
             )
         }
     }
