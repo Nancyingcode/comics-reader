@@ -23,7 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -33,6 +33,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -69,8 +70,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.BLACK),
+            navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.BLACK),
         )
         setContent {
             val covers = remember { coverImageLoader(applicationContext, reader.images) }
@@ -79,6 +80,9 @@ class MainActivity : ComponentActivity() {
             var sourceDialog by rememberSaveable { mutableStateOf<String?>(null) }
             var clearCacheDialog by rememberSaveable { mutableStateOf(false) }
             var bookToDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
+            var bookActionsId by rememberSaveable { mutableStateOf<String?>(null) }
+            var bookToOrganizeId by rememberSaveable { mutableStateOf<String?>(null) }
+            val libraryState = rememberSaveableStateHolder()
             DisposableEffect(covers) { onDispose { covers.shutdown() } }
             MaterialTheme(colorScheme = ReaderColors) {
                 Surface(Modifier.fillMaxSize()) {
@@ -126,40 +130,70 @@ class MainActivity : ComponentActivity() {
                                     reader::browseWebDav, reader::importWebDav, reader::retryOperation)
                             }
                             details != null -> {
-                                BackHandler(onBack = reader::backToShelf)
+                                BackHandler(onBack = reader::backToLibrary)
                                 BookScreen(
-                                    details, covers, reader::backToShelf,
+                                    details, covers, reader::backToLibrary,
                                     onResume = { reader.resumeBook(details.book.id) },
                                     onChapter = reader::openChapter,
                                     onRefresh = { reader.refreshBook(details.book.id) },
                                     onOffline = { item ->
                                         if (item.isOffline) reader.removeOffline(item.id) else reader.saveOffline(item.id)
                                     },
+                                    onFavorite = { reader.setFavorite(details.book) },
+                                    onOrganize = { bookToOrganizeId = details.book.id },
+                                    editing = reader.editingLibrary,
                                     onDelete = { bookToDeleteId = details.book.id },
                                 )
                             }
-                            else -> ShelfScreen(
-                                reader.books, reader.libraryLoading, covers,
-                                onDirectory = { directoryPicker.launch(null) },
-                                onWebDav = { sourceDialog = "dav" },
-                                onHttps = { sourceDialog = "link" },
-                                onClearCache = { clearCacheDialog = true },
-                                // 部分文件提供方将 CBZ 标为通用二进制，由导入器验证 ZIP 格式。
-                                onArchive = { archivePicker.launch(arrayOf("*/*")) },
-                                onSelect = reader::selectBook,
-                                onResume = reader::resumeBook,
-                                onDelete = { bookToDeleteId = it },
+                            else -> libraryState.SaveableStateProvider("library") {
+                                LibraryScreen(
+                                    reader, covers,
+                                    onDirectory = { directoryPicker.launch(null) },
+                                    onWebDav = { sourceDialog = "dav" },
+                                    onHttps = { sourceDialog = "link" },
+                                    onClearCache = { clearCacheDialog = true },
+                                    // 部分文件提供方将 CBZ 标为通用二进制，由导入器验证 ZIP 格式。
+                                    onArchive = { archivePicker.launch(arrayOf("*/*")) },
+                                    onBookActions = { bookActionsId = it },
+                                )
+                            }
+                        }
+                        fun findBook(id: String): BookSummary? =
+                            reader.books.firstOrNull { it.id == id } ?: details?.book?.takeIf { it.id == id }
+
+                        bookActionsId?.let(::findBook)?.let { book ->
+                            BookActionsDialog(
+                                book, reader.editingLibrary, onDismiss = { bookActionsId = null },
+                                onFavorite = {
+                                    bookActionsId = null
+                                    reader.setFavorite(book)
+                                },
+                                onOrganize = {
+                                    bookActionsId = null
+                                    bookToOrganizeId = book.id
+                                },
+                                onDelete = {
+                                    bookActionsId = null
+                                    bookToDeleteId = book.id
+                                },
                             )
                         }
-                        val bookToDelete = details?.book?.takeIf { it.id == bookToDeleteId }
-                            ?: reader.books.firstOrNull { it.id == bookToDeleteId }
-                        if (bookToDelete != null) {
+                        val shelves = reader.bookshelves
+                        val bookToOrganize = bookToOrganizeId?.let(::findBook)
+                        if (bookToOrganize != null && shelves != null) {
+                            BookShelvesDialog(
+                                bookToOrganize, shelves, reader.editingLibrary, onDismiss = { bookToOrganizeId = null },
+                            ) { shelfIds, name ->
+                                reader.organizeBook(bookToOrganize.id, shelfIds, name) { bookToOrganizeId = null }
+                            }
+                        }
+                        bookToDeleteId?.let(::findBook)?.let { book ->
                             DeleteBookDialog(
-                                bookToDelete,
+                                book,
                                 onDismiss = { bookToDeleteId = null },
                                 onDelete = {
                                     bookToDeleteId = null
-                                    reader.deleteBook(bookToDelete.id)
+                                    reader.deleteBook(book.id)
                                 },
                             )
                         }
@@ -252,11 +286,11 @@ private fun ReaderSystemBars(window: Window) {
 
 @Composable
 private fun DeleteBookDialog(book: BookSummary, onDismiss: () -> Unit, onDelete: () -> Unit) {
-    val removedData = if (book.isRemote) "阅读进度和此书独有的离线副本" else "阅读进度"
+    val removedData = if (book.isRemote) "阅读进度、收藏、书架分类和此书独有的离线副本" else "阅读进度、收藏和书架分类"
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("删除图书") },
-        text = { Text("“${book.name}”将从书架删除，${removedData}也会清除。原始文件会保留。") },
+        text = { Text("“${book.name}”将从图书库移除，同时清除${removedData}。") },
         confirmButton = {
             TextButton(onClick = onDelete) { Text("删除", color = MaterialTheme.colorScheme.error) }
         },
@@ -264,12 +298,23 @@ private fun DeleteBookDialog(book: BookSummary, onDismiss: () -> Unit, onDelete:
     )
 }
 
-private val ReaderColors = darkColorScheme(
-    primary = Color(0xFFFFC184),
-    onPrimary = Color(0xFF422B15),
-    surfaceVariant = Color(0xFF302D29),
-    onSurfaceVariant = Color(0xFFCDC4BA),
-    background = Color(0xFF151514),
-    surface = Color(0xFF151514),
-    onSurface = Color(0xFFF4EFE7),
+private val ReaderColors = lightColorScheme(
+    primary = Color(0xFF285B8A),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFD6E8FA),
+    onPrimaryContainer = Color(0xFF173B5E),
+    secondary = Color(0xFF4D6174),
+    surface = Color.White,
+    background = Color.White,
+    onBackground = Color(0xFF17222D),
+    onSurface = Color(0xFF17222D),
+    surfaceVariant = Color(0xFFE7EDF4),
+    onSurfaceVariant = Color(0xFF425363),
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Color(0xFFF4F7FA),
+    surfaceContainer = Color(0xFFEBF0F6),
+    surfaceContainerHigh = Color(0xFFE5ECF4),
+    surfaceContainerHighest = Color(0xFFDFE7F0),
+    outline = Color(0xFF697A8A),
+    outlineVariant = Color(0xFFDCE5EE),
 )

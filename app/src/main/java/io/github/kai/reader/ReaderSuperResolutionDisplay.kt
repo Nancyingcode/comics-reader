@@ -7,6 +7,7 @@ import android.util.Log
 import android.util.LruCache
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -17,7 +18,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
@@ -268,6 +268,7 @@ private fun EnhancedRegion(
     colorFilter: ColorFilter?,
 ) {
     val bitmap = remember(result) { result.bitmap.asImageBitmap() }
+    val background = MaterialTheme.colorScheme.surface
     Canvas(Modifier.fillMaxSize()) {
         val rowScale = size.height / (strip.sourceBottom - strip.sourceTop)
         val top = (band.top - strip.sourceTop) * rowScale
@@ -277,8 +278,8 @@ private fun EnhancedRegion(
         val sampleScale = paddedHeight / result.decodedHeight
         val pixels = IntSize(bitmap.width, bitmap.height)
         clipRect(top = top, bottom = bottom) {
-            // Transparent pixels replace the original strip's pixels over the reader's black background.
-            drawRect(Color.Black)
+            // Clear the original strip so transparent pixels reveal the reader background.
+            drawRect(background)
             withTransform({
                 translate(top = paddedOrigin + result.sampledTop * sampleScale)
                 scale(size.width / pixels.width, sampleScale / SUPER_RESOLUTION_SCALE, Offset.Zero)

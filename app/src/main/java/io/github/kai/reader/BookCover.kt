@@ -34,7 +34,12 @@ internal fun coverImageLoader(context: Context, images: LocalImages): ImageLoade
 }
 
 @Composable
-internal fun BookCover(book: BookSummary, loader: ImageLoader, modifier: Modifier) {
+internal fun BookCover(
+    book: BookSummary,
+    loader: ImageLoader,
+    modifier: Modifier,
+    contentScale: ContentScale = ContentScale.Fit,
+) {
     BoxWithConstraints(
         modifier.clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant)
     ) {
@@ -52,7 +57,7 @@ internal fun BookCover(book: BookSummary, loader: ImageLoader, modifier: Modifie
             model = request,
             imageLoader = loader,
             contentDescription = "${book.name}封面",
-            contentScale = ContentScale.Fit,
+            contentScale = contentScale,
             modifier = Modifier.fillMaxSize(),
         )
     }

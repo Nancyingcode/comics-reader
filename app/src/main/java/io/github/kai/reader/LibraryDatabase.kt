@@ -1,5 +1,6 @@
 package io.github.kai.reader
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Embedded
@@ -7,9 +8,12 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import androidx.room.Relation
 import androidx.room.RoomDatabase
+import androidx.room.Transaction
 import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
@@ -30,6 +34,7 @@ data class BookSummary(
     val lastReadAt: Long?,
     val isRemote: Boolean = false,
     val unindexedChapterCount: Int = 0,
+    val isFavorite: Boolean = false,
 )
 
 data class ChapterSummary(
@@ -74,7 +79,39 @@ internal data class LibraryBook(
     val indexedAt: Long,
     val lastChapterKey: String?,
     val lastReadAt: Long?,
+    @ColumnInfo(defaultValue = "0") val isFavorite: Boolean = false,
 )
+
+@Entity(tableName = "bookshelves", indices = [Index(value = ["name"], unique = true)])
+internal data class LibraryShelf(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    @ColumnInfo(collate = ColumnInfo.NOCASE) val name: String,
+)
+
+@Entity(
+    tableName = "bookshelf_books",
+    primaryKeys = ["shelfId", "bookId"],
+    foreignKeys = [
+        ForeignKey(entity = LibraryShelf::class, parentColumns = ["id"], childColumns = ["shelfId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = LibraryBook::class, parentColumns = ["id"], childColumns = ["bookId"], onDelete = ForeignKey.CASCADE),
+    ],
+    indices = [Index("bookId")],
+)
+internal data class LibraryShelfBook(val shelfId: Long, val bookId: String)
+
+internal data class Bookshelf(
+    @Embedded val shelf: LibraryShelf,
+    @Relation(
+        parentColumn = "id",
+        entityColumn = "shelfId",
+        entity = LibraryShelfBook::class,
+        projection = ["bookId"],
+    )
+    val bookIds: List<String>,
+) {
+    val id: Long get() = shelf.id
+    val name: String get() = shelf.name
+}
 
 @Entity(
     tableName = "chapters",
@@ -152,7 +189,7 @@ internal data class BookSummaryRow(
         return BookSummary(
             book.id, book.name, book.sourceUri, book.isArchive, book.cover.readerPage(), book.chapterCount,
             book.pageCount, book.indexedAt, lastChapterName, lastPageNumber, lastPageFraction, book.lastReadAt,
-            isRemote, if (isRemote) unindexedChapterCount else 0,
+            isRemote, if (isRemote) unindexedChapterCount else 0, book.isFavorite,
         )
     }
 }
@@ -193,6 +230,31 @@ private const val BOOK_SUMMARIES = """
 internal interface LibraryDao {
     @Query("$BOOK_SUMMARIES ORDER BY b.lastReadAt DESC, b.indexedAt DESC, b.name")
     fun observeBooks(): Flow<List<BookSummaryRow>>
+
+    @Transaction
+    @Query("SELECT * FROM bookshelves ORDER BY name, id")
+    fun observeBookshelves(): Flow<List<Bookshelf>>
+
+    @Query("SELECT id FROM bookshelves")
+    suspend fun bookshelfIds(): List<Long>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertBookshelf(shelf: LibraryShelf): Long
+
+    @Query("UPDATE OR IGNORE bookshelves SET name = :name WHERE id = :shelfId")
+    suspend fun renameBookshelf(shelfId: Long, name: String): Int
+
+    @Query("DELETE FROM bookshelves WHERE id = :shelfId")
+    suspend fun deleteBookshelf(shelfId: Long)
+
+    @Query("DELETE FROM bookshelf_books WHERE bookId = :bookId")
+    suspend fun clearBookShelves(bookId: String)
+
+    @Insert
+    suspend fun putShelfBooks(books: List<LibraryShelfBook>)
+
+    @Query("UPDATE books SET isFavorite = :isFavorite WHERE id = :bookId")
+    suspend fun setFavorite(bookId: String, isFavorite: Boolean)
 
     @Query("$BOOK_SUMMARIES WHERE b.id = :bookId")
     suspend fun bookSummary(bookId: String): BookSummaryRow?
@@ -287,8 +349,11 @@ internal interface LibraryDao {
 }
 
 @Database(
-    entities = [LibraryBook::class, LibraryChapter::class, LibraryPage::class, LibraryProgress::class],
-    version = 2,
+    entities = [
+        LibraryBook::class, LibraryChapter::class, LibraryPage::class, LibraryProgress::class,
+        LibraryShelf::class, LibraryShelfBook::class,
+    ],
+    version = 3,
     exportSchema = true,
 )
 internal abstract class LibraryDatabase : RoomDatabase() {
@@ -300,5 +365,28 @@ internal val LIBRARY_MIGRATION_1_2 = object : Migration(1, 2) {
         db.execSQL("ALTER TABLE books ADD COLUMN cover_remoteVersion TEXT")
         db.execSQL("ALTER TABLE chapters ADD COLUMN sourceVersion TEXT")
         db.execSQL("ALTER TABLE pages ADD COLUMN remoteVersion TEXT")
+    }
+}
+
+internal val LIBRARY_MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE books ADD COLUMN isFavorite INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS bookshelves (
+                id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                name TEXT NOT NULL COLLATE NOCASE
+            )
+        """.trimIndent())
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_bookshelves_name ON bookshelves (name)")
+        db.execSQL("""
+            CREATE TABLE IF NOT EXISTS bookshelf_books (
+                shelfId INTEGER NOT NULL,
+                bookId TEXT NOT NULL,
+                PRIMARY KEY (shelfId, bookId),
+                FOREIGN KEY (shelfId) REFERENCES bookshelves (id) ON DELETE CASCADE,
+                FOREIGN KEY (bookId) REFERENCES books (id) ON DELETE CASCADE
+            )
+        """.trimIndent())
+        db.execSQL("CREATE INDEX IF NOT EXISTS index_bookshelf_books_bookId ON bookshelf_books (bookId)")
     }
 }

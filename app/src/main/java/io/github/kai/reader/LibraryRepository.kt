@@ -39,7 +39,7 @@ internal class LibraryRepository private constructor(context: Context) {
     val images = LocalImages(context)
     val remote = images.remote
     private val database = Room.databaseBuilder(context, LibraryDatabase::class.java, "local-library.db")
-        .addMigrations(LIBRARY_MIGRATION_1_2)
+        .addMigrations(LIBRARY_MIGRATION_1_2, LIBRARY_MIGRATION_2_3)
         .build()
     private val dao = database.library()
     private val legacyPreferences = context.getSharedPreferences("local-reading", Context.MODE_PRIVATE)
@@ -50,6 +50,46 @@ internal class LibraryRepository private constructor(context: Context) {
     private val offlineChanges = Mutex()
     private val writeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val books = dao.observeBooks().map { rows -> rows.map(BookSummaryRow::summary) }
+    val bookshelves = dao.observeBookshelves()
+
+    suspend fun setFavorite(bookId: String, isFavorite: Boolean) = writes.withLock {
+        dao.setFavorite(bookId, isFavorite)
+    }
+
+    suspend fun createBookshelf(name: String) {
+        writes.withLock { insertBookshelf(name) }
+    }
+
+    suspend fun renameBookshelf(shelfId: Long, name: String) = writes.withLock {
+        if (dao.renameBookshelf(shelfId, bookshelfName(name)) == 0) {
+            val message = if (shelfId in dao.bookshelfIds()) "这个书架名称已存在。" else "这个书架已被删除。"
+            throw IOException(message)
+        }
+    }
+
+    suspend fun deleteBookshelf(shelfId: Long) = writes.withLock {
+        dao.deleteBookshelf(shelfId)
+    }
+
+    suspend fun organizeBook(bookId: String, shelfIds: Collection<Long>, newShelfName: String?) = writes.withLock {
+        // 创建书架和更新分类必须同时成功，重名时需要保留原来的归类。
+        database.withTransaction {
+            if (dao.book(bookId) == null) throw IOException("这部漫画已不在书库中。")
+            val selectedIds = shelfIds.intersect(dao.bookshelfIds().toSet()).toMutableSet()
+            newShelfName?.let { selectedIds.add(insertBookshelf(it)) }
+            dao.clearBookShelves(bookId)
+            dao.putShelfBooks(selectedIds.map { LibraryShelfBook(it, bookId) })
+        }
+    }
+
+    private suspend fun insertBookshelf(name: String): Long {
+        val id = dao.insertBookshelf(LibraryShelf(name = bookshelfName(name)))
+        if (id == -1L) throw IOException("这个书架名称已存在。")
+        return id
+    }
+
+    private fun bookshelfName(name: String): String =
+        name.trim().ifEmpty { throw IOException("请输入书架名称。") }
 
     suspend fun importSource(source: Uri, isArchive: Boolean) = withContext(Dispatchers.IO) {
         val indexed = images.index(source, isArchive)
@@ -336,6 +376,7 @@ internal class LibraryRepository private constructor(context: Context) {
             indexedAt = maxOf(System.currentTimeMillis(), (previous?.indexedAt ?: 0) + 1),
             lastChapterKey = lastChapterKey,
             lastReadAt = lastReadAt,
+            isFavorite = previous?.isFavorite ?: false,
         )
         dao.putBook(book)
         dao.deleteChapters(bookId)

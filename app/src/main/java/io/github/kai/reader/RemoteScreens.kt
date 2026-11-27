@@ -141,7 +141,7 @@ internal fun WebDavScreen(
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(Modifier.widthIn(max = 840.dp).fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                TextButton(onClick = onClose) { Text("返回书架") }
+                TextButton(onClick = onClose) { Text("返回") }
                 if (browser.canGoBack) TextButton(onClick = onBack) { Text("上一级") }
             }
             Text("WebDAV 书库", style = MaterialTheme.typography.headlineMedium)
