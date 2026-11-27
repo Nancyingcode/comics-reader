@@ -5,6 +5,8 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.net.ProtocolException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.TimeUnit
@@ -16,6 +18,7 @@ import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -123,7 +126,10 @@ internal data class RemoteFileInfo(val version: RemoteVersion, val effectiveUrlK
     fun matches(expected: RemoteVersion): Boolean = expected.matches(version.copy(rangeUrlKey = effectiveUrlKey))
 }
 
-internal class RemoteUnavailable(cause: IOException? = null) : IOException("无法连接远程来源，请检查网络后重试。", cause)
+internal class RemoteUnavailable(
+    cause: IOException? = null,
+    val canRetry: Boolean = false,
+) : IOException("无法连接远程来源，请检查网络后重试。", cause)
 
 internal class RemoteContentChanged : IOException("远程内容已更改，请重新打开章节。")
 
@@ -300,6 +306,7 @@ internal class RemoteTransport(client: OkHttpClient = OkHttpClient()) {
         consume: (Response) -> T,
     ): T {
         var url = location.url
+        var retried = false
         repeat(6) {
             if (!url.canRead(allowHttp = account != null) || account?.permits(url) == false) {
                 throw IOException("远程直链须使用 HTTPS，WebDAV 地址须位于已连接的目录中。")
@@ -308,7 +315,8 @@ internal class RemoteTransport(client: OkHttpClient = OkHttpClient()) {
             if (account != null && (account.username.isNotEmpty() || account.password.isNotEmpty())) {
                 builder.header("Authorization", Credentials.basic(account.username, account.password, Charsets.UTF_8))
             }
-            when (val result = awaitResponse(builder.build(), discard) { response ->
+            val httpRequest = builder.build()
+            val readResponse: (Response) -> RemoteResponse<T> = { response ->
                 if (response.code in redirectCodes) {
                     val nextUrl = response.header("Location")?.let(url::resolve)
                         ?: throw IOException("服务器返回的跳转地址无效。")
@@ -316,7 +324,18 @@ internal class RemoteTransport(client: OkHttpClient = OkHttpClient()) {
                 } else {
                     RemoteResponse.Final(consume(response))
                 }
-            }) {
+            }
+            val result = try {
+                awaitResponse(httpRequest, discard, readResponse)
+            } catch (failure: RemoteUnavailable) {
+                val canRetry = account != null && failure.canRetry && !retried
+                if (!canRetry) throw failure
+                // 重新发起同一个只读请求，沿用请求的鉴权和版本约束。
+                retried = true
+                delay(250)
+                awaitResponse(httpRequest, discard, readResponse)
+            }
+            when (result) {
                 is RemoteResponse.Redirect -> url = result.url
                 is RemoteResponse.Final -> return result.value
             }
@@ -340,7 +359,7 @@ internal class RemoteTransport(client: OkHttpClient = OkHttpClient()) {
                         val failure = when (e) {
                             is SSLHandshakeException, is SSLPeerUnverifiedException -> IOException("无法验证 HTTPS 服务器证书。", e)
                             is ProtocolException -> IOException("服务器返回了无效的 HTTP 响应。", e)
-                            else -> RemoteUnavailable(e)
+                            else -> RemoteUnavailable(e, canRetry = e.isInterruptedRead())
                         }
                         continuation.resumeWithException(failure)
                     }
@@ -380,7 +399,12 @@ internal class RemoteTransport(client: OkHttpClient = OkHttpClient()) {
         when (code) {
             401, 403 -> throw IOException("远程来源拒绝访问，请检查用户名、密码和目录权限。")
             404, 410 -> throw RemoteMissing("远程文件不存在或已移动，请刷新来源。")
-            408, 429, in 500..599 -> throw RemoteUnavailable()
+            408, 429, in 500..599 -> {
+                val retryAfter = header("Retry-After")?.trim()
+                val canRetryNow = retryAfter == null || retryAfter == "0"
+                val canRetry = code in retryableStatuses && canRetryNow && priorResponse?.code != code
+                throw RemoteUnavailable(canRetry = canRetry)
+            }
             else -> throw IOException("远程服务器返回 HTTP $code。")
         }
     }
@@ -389,6 +413,7 @@ internal class RemoteTransport(client: OkHttpClient = OkHttpClient()) {
         val redirectCodes = setOf(301, 302, 303, 307, 308)
         val unsupportedRangeStatuses = setOf(400, 405, 416, 501)
         val changedRangeStatuses = setOf(404, 410, 412, 416)
+        val retryableStatuses = setOf(408, 502, 503, 504)
         val propfind = """<?xml version="1.0" encoding="utf-8"?>
             <propfind xmlns="DAV:"><prop><resourcetype/><displayname/><getcontenttype/>
             <getcontentlength/><getetag/><getlastmodified/></prop></propfind>
@@ -479,10 +504,13 @@ private class CheckedRangeInput(
         } catch (_: ProtocolException) {
             throw RemoteRangeUnsupported()
         } catch (failure: IOException) {
-            throw RemoteUnavailable(failure)
+            throw RemoteUnavailable(failure, canRetry = failure.isInterruptedRead())
         }
     }
 }
+
+private fun IOException.isInterruptedRead(): Boolean =
+    this is SocketException || this is SocketTimeoutException || this is EOFException || cause is EOFException
 
 internal fun InputStream.readRangeBytes(count: Int): ByteArray {
     val bytes = ByteArray(count)

@@ -1,7 +1,9 @@
 package io.github.kai.reader
 
+import java.io.EOFException
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -185,6 +187,106 @@ class RemoteTransportTest {
             runBlocking { transport.download(source, null, target, null, expected) {} }
         }
         assertFalse(target.exists())
+    }
+
+    @Test
+    fun webDavRetriesDisconnectedArchiveTailAndPageWithTheSameHeaders() = runBlocking {
+        val root = webDavRoot("http://dav.example/", "comics")
+        val source = RemoteLocation(checkNotNull(root.resolve("volume.cbz")), "account")
+        val account = RemoteAccount(root, "reader", "local-password")
+        val requests = CopyOnWriteArrayList<Request>()
+        val failedRanges = mutableSetOf<String>()
+        val tag = "\"version-1\""
+        val transport = fakeTransport { chain ->
+            val request = chain.request()
+            val range = checkNotNull(request.header("Range"))
+            requests.add(request)
+            if (failedRanges.add(range)) {
+                if (range == "bytes=-2") throw IOException("Unexpected end of stream", EOFException())
+                throw SocketException("Connection reset")
+            }
+            if (range == "bytes=-2") {
+                chain.response(206, "45".toResponseBody(), mapOf("ETag" to tag, "Content-Range" to "bytes 4-5/6"))
+            } else {
+                chain.response(206, "23".toResponseBody(), mapOf("ETag" to tag, "Content-Range" to "bytes 2-3/6"))
+            }
+        }
+
+        val tail = transport.archiveTail(source, account, 2)
+        val page = transport.archiveRange(tail.location, account, 2, 2, tail.version) { it.readRangeBytes(2) }
+
+        assertEquals("45", tail.bytes.decodeToString())
+        assertEquals("23", page.decodeToString())
+        assertEquals(listOf("bytes=-2", "bytes=-2", "bytes=2-3", "bytes=2-3"), requests.map { it.header("Range") })
+        assertEquals(listOf(null, null, tag, tag), requests.map { it.header("If-Range") })
+        assertTrue(requests.all { it.header("Authorization") == Credentials.basic("reader", "local-password") })
+    }
+
+    @Test
+    fun webDavRetriesAnInterruptedRangeAfterDiscardingThePartialFile() = runBlocking {
+        val root = webDavRoot("http://dav.example/", "comics")
+        val source = RemoteLocation(checkNotNull(root.resolve("volume.cbz")), "account")
+        val account = RemoteAccount(root, "", "")
+        val tag = "\"version-1\""
+        val expected = RemoteVersion(etag = tag, length = 4, rangeUrlKey = remoteDigest(source.url.toString()))
+        val target = directory.newFile()
+        var requests = 0
+        val transport = fakeTransport { chain ->
+            val body = if (++requests == 1) {
+                object : ResponseBody() {
+                    private val partial = object : Source {
+                        private var started = false
+
+                        override fun read(sink: Buffer, byteCount: Long): Long {
+                            if (started) throw SocketException("Connection reset")
+                            started = true
+                            sink.writeUtf8("ab")
+                            return 2
+                        }
+
+                        override fun timeout() = Timeout.NONE
+                        override fun close() = Unit
+                    }.buffer()
+
+                    override fun contentType() = null
+                    override fun contentLength() = 4L
+                    override fun source() = partial
+                }
+            } else {
+                assertFalse(target.exists())
+                "1234".toResponseBody()
+            }
+            chain.response(206, body, mapOf("ETag" to tag, "Content-Range" to "bytes 0-3/4"))
+        }
+
+        transport.archiveRange(source, account, 0, 4, expected, discard = { target.delete() }) { input ->
+            target.outputStream().use { input.copyTo(it) }
+        }
+
+        assertEquals(2, requests)
+        assertEquals("1234", target.readText())
+    }
+
+    @Test
+    fun webDavLimitsRetriesAndRespectsServerWaits() {
+        val root = webDavRoot("http://dav.example/", "comics")
+        val source = RemoteLocation(checkNotNull(root.resolve("volume.cbz")), "account")
+        val account = RemoteAccount(root, "", "")
+        var attempts = 0
+        val unavailable = fakeTransport {
+            attempts++
+            throw SocketException("Connection reset")
+        }
+        assertThrows(RemoteUnavailable::class.java) { runBlocking { unavailable.archiveTail(source, account, 2) } }
+        assertEquals(2, attempts)
+
+        var busyAttempts = 0
+        val busy = fakeTransport { chain ->
+            busyAttempts++
+            chain.response(503, headers = mapOf("Retry-After" to "5"))
+        }
+        assertThrows(RemoteUnavailable::class.java) { runBlocking { busy.archiveTail(source, account, 2) } }
+        assertEquals(1, busyAttempts)
     }
 
     @Test
