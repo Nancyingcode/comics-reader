@@ -1,6 +1,7 @@
 #include <jni.h>
 
 #if defined(KAI_HAS_NCNN)
+#include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
 #include <android/bitmap.h>
 #include <android/log.h>
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace {
 constexpr int kScale = 2;
@@ -24,6 +26,21 @@ constexpr char kTag[] = "KaiSuperResolution";
 
 // Kotlin serializes model setup and tile inference on one dispatcher for the process.
 std::unique_ptr<ncnn::Net> model;
+
+int loadModelGraph(ncnn::Net& net, AAssetManager* assets) {
+    std::unique_ptr<AAsset, decltype(&AAsset_close)> asset(
+        AAssetManager_open(assets, "super-resolution/scale2.0x_model.param", AASSET_MODE_BUFFER),
+        AAsset_close
+    );
+    if (!asset) return -1;
+    const auto* bytes = static_cast<const char*>(AAsset_getBuffer(asset.get()));
+    if (!bytes) return -1;
+
+    // Older Windows checkouts may have CRLF. Keep this until the bundled ncnn Android reader accepts it.
+    std::string graph(bytes, static_cast<size_t>(AAsset_getLength(asset.get())));
+    graph.erase(std::remove(graph.begin(), graph.end(), '\r'), graph.end());
+    return net.load_param_mem(graph.c_str());
+}
 
 class BitmapPixels {
 public:
@@ -190,7 +207,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_io_github_kai_reader_NativeSuperResol
         // Returning OpenMP workers promptly between tiles leaves CPU time for scrolling and decoding.
         net->opt.openmp_blocktime = 0;
         net->opt.use_fp16_arithmetic = false;
-        const int graphResult = net->load_param(assets, "super-resolution/scale2.0x_model.param");
+        const int graphResult = loadModelGraph(*net, assets);
         if (graphResult != 0) {
             __android_log_print(ANDROID_LOG_WARN, kTag, "waifu2x graph load failed (%d)", graphResult);
             return JNI_FALSE;

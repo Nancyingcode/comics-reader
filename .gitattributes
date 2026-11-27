@@ -1,0 +1,2 @@
+# Keep the bundled ncnn model parameters identical to the upstream asset.
+app/src/main/assets/super-resolution/*.param text eol=lf
