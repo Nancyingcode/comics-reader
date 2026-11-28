@@ -1,6 +1,11 @@
 package io.github.kai.reader
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,10 +24,12 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -36,28 +43,50 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.ImageLoader
+
+private const val SEARCH_ACTION_FADE_MS = 120
+private const val LIBRARY_TAB_COLOR_MS = 140
+
+private val LibraryQuerySaver = Saver<TextFieldValue, Any>(
+    save = { value -> with(TextFieldValue.Saver) { save(value) } },
+    restore = { value ->
+        // An activity saved by the previous search field only has the query text.
+        if (value is String) TextFieldValue(value, TextRange(value.length)) else TextFieldValue.Saver.restore(value)
+    },
+)
 
 private enum class LibraryTab(val label: String, val icon: Int) {
     Home("首页", R.drawable.ic_library_home),
@@ -76,25 +105,52 @@ internal fun LibraryScreen(
     onBookActions: (String) -> Unit,
 ) {
     var tab by rememberSaveable { mutableStateOf(LibraryTab.Home) }
-    var query by rememberSaveable { mutableStateOf("") }
+    var visitedTabs by remember { mutableStateOf(listOf(tab)) }
+    var query by rememberSaveable(stateSaver = LibraryQuerySaver) { mutableStateOf(TextFieldValue()) }
     val tabState = rememberSaveableStateHolder()
-    BackHandler(enabled = tab == LibraryTab.Shelf || query.isNotEmpty()) {
-        if (tab == LibraryTab.Shelf) tab = LibraryTab.Home else query = ""
+    val searchFocusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    var searchFocused by remember { mutableStateOf(false) }
+    var restoreSearchFocus by remember { mutableStateOf(false) }
+    fun selectTab(target: LibraryTab) {
+        if (target == tab) return
+        if (tab == LibraryTab.Home && searchFocused) {
+            // The retained search field must release keyboard input while its page is hidden.
+            restoreSearchFocus = true
+            focusManager.clearFocus()
+        }
+        if (target !in visitedTabs) visitedTabs = visitedTabs + target
+        tab = target
+    }
+    LaunchedEffect(tab, restoreSearchFocus) {
+        if (tab == LibraryTab.Home && restoreSearchFocus) {
+            searchFocusRequester.requestFocus()
+            restoreSearchFocus = false
+        }
+    }
+    BackHandler(enabled = tab == LibraryTab.Shelf || query.text.isNotEmpty()) {
+        if (tab == LibraryTab.Shelf) selectTab(LibraryTab.Home) else query = TextFieldValue()
     }
 
     Column(Modifier.fillMaxSize()) {
-        Box(Modifier.fillMaxWidth().weight(1f)) {
-            tabState.SaveableStateProvider(tab.name) {
-                when (tab) {
+        RetainedLibraryPages(visitedTabs, { tab }, Modifier.fillMaxWidth().weight(1f)) { page ->
+            tabState.SaveableStateProvider(page.name) {
+                when (page) {
                     LibraryTab.Home -> HomeScreen(
                         reader, covers, query, { query = it },
                         onDirectory, onArchive, onWebDav, onHttps, onClearCache, onBookActions,
+                        searchFocusRequester = searchFocusRequester,
+                        onSearchFocusChanged = { searchFocused = it },
+                        isActive = { tab == LibraryTab.Home },
                     )
-                    LibraryTab.Shelf -> BookshelfScreen(reader, covers, onBookActions)
+                    LibraryTab.Shelf -> BookshelfScreen(
+                        reader, covers, onBookActions, onBackToHome = { selectTab(LibraryTab.Home) },
+                        isActive = { tab == LibraryTab.Shelf },
+                    )
                 }
             }
         }
-        LibraryNavigation(tab, onSelect = { tab = it })
+        LibraryNavigation(tab, onSelect = ::selectTab)
     }
 }
 
@@ -102,24 +158,30 @@ internal fun LibraryScreen(
 private fun HomeScreen(
     reader: ReaderViewModel,
     covers: ImageLoader,
-    query: String,
-    onQueryChange: (String) -> Unit,
+    query: TextFieldValue,
+    onQueryChange: (TextFieldValue) -> Unit,
     onDirectory: () -> Unit,
     onArchive: () -> Unit,
     onWebDav: () -> Unit,
     onHttps: () -> Unit,
     onClearCache: () -> Unit,
     onBookActions: (String) -> Unit,
+    searchFocusRequester: FocusRequester,
+    onSearchFocusChanged: (Boolean) -> Unit,
+    isActive: () -> Boolean,
 ) {
-    val search = query.trim()
+    val search = query.text.trim()
     val books = reader.books
     val visibleBooks = remember(books, search) {
         if (search.isEmpty()) books else books.filter { it.name.contains(search, ignoreCase = true) }
     }
-    val recent = books.firstOrNull { it.lastReadAt != null }.takeIf { search.isEmpty() }
-    var showMore by remember { mutableStateOf(false) }
+    val recent = books.firstOrNull { it.lastReadAt != null }
+    val showResume = recent != null && search.isEmpty()
     Column(Modifier.fillMaxSize()) {
-        LibrarySearchBar(query, onQueryChange, onDirectory, onArchive, onWebDav, onHttps)
+        LibrarySearchBar(
+            query, onQueryChange, onDirectory, onArchive, onWebDav, onHttps, searchFocusRequester, onSearchFocusChanged,
+            isActive,
+        )
         Row(
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -134,14 +196,18 @@ private fun HomeScreen(
             }
             Spacer(Modifier.weight(1f))
             Box {
+                val active = isActive()
+                var showMore by remember(active) { mutableStateOf(false) }
                 IconButton(onClick = { showMore = true }) {
                     Icon(painterResource(R.drawable.ic_library_more), contentDescription = "更多操作")
                 }
-                DropdownMenu(expanded = showMore, onDismissRequest = { showMore = false }) {
-                    DropdownMenuItem(text = { Text("清理阅读缓存") }, onClick = {
-                        showMore = false
-                        onClearCache()
-                    })
+                if (active) {
+                    DropdownMenu(expanded = showMore, onDismissRequest = { showMore = false }) {
+                        DropdownMenuItem(text = { Text("清理阅读缓存") }, onClick = {
+                            showMore = false
+                            onClearCache()
+                        })
+                    }
                 }
             }
         }
@@ -150,8 +216,9 @@ private fun HomeScreen(
                 visibleBooks.isNotEmpty() -> key(search) {
                     LibraryBookGrid(
                         visibleBooks, covers, reader::selectBook, onBookActions,
+                        isActive = isActive,
                         contentPadding = PaddingValues(
-                            start = 16.dp, end = 16.dp, top = 4.dp, bottom = if (recent == null) 16.dp else 72.dp,
+                            start = 16.dp, end = 16.dp, top = 4.dp, bottom = if (showResume) 72.dp else 16.dp,
                         ),
                     )
                 }
@@ -159,10 +226,13 @@ private fun HomeScreen(
                 search.isNotEmpty() -> LibraryEmptyState("没有找到匹配的图书")
                 else -> LibraryEmptyState("还没有图书", "点击右上角的导入图标添加漫画")
             }
-            if (recent != null) {
+            AnimatedSearchAction(
+                visible = showResume,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+            ) {
                 FloatingActionButton(
-                    onClick = { reader.resumeBook(recent.id) },
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+                    onClick = { if (showResume) recent?.let { reader.resumeBook(it.id) } },
+                    modifier = Modifier.hideExitingAction(showResume),
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                 ) {
@@ -175,16 +245,19 @@ private fun HomeScreen(
 
 @Composable
 private fun LibrarySearchBar(
-    query: String,
-    onQueryChange: (String) -> Unit,
+    query: TextFieldValue,
+    onQueryChange: (TextFieldValue) -> Unit,
     onDirectory: () -> Unit,
     onArchive: () -> Unit,
     onWebDav: () -> Unit,
     onHttps: () -> Unit,
+    searchFocusRequester: FocusRequester,
+    onSearchFocusChanged: (Boolean) -> Unit,
+    isActive: () -> Boolean,
 ) {
     val focus = LocalFocusManager.current
     val colors = MaterialTheme.colorScheme
-    var showImport by remember { mutableStateOf(false) }
+    val showClear = query.text.isNotEmpty()
     val sources = listOf("目录" to onDirectory, "压缩包" to onArchive, "WebDAV" to onWebDav, "HTTPS 直链" to onHttps)
     Surface(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
@@ -201,24 +274,31 @@ private fun LibrarySearchBar(
                 value = query,
                 onValueChange = onQueryChange,
                 singleLine = true,
-                modifier = Modifier.weight(1f).semantics { contentDescription = "搜索图书" },
+                modifier = Modifier.weight(1f).focusRequester(searchFocusRequester)
+                    .onFocusChanged { onSearchFocusChanged(it.isFocused) }
+                    .semantics { contentDescription = "搜索图书" },
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
                 cursorBrush = SolidColor(colors.primary),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
                 decorationBox = { input ->
                     Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
-                        if (query.isEmpty()) Text("搜索", color = colors.onSurfaceVariant)
+                        if (query.text.isEmpty()) Text("搜索", color = colors.onSurfaceVariant)
                         input()
                     }
                 },
             )
-            if (query.isNotEmpty()) {
-                IconButton(onClick = { onQueryChange("") }) {
+            AnimatedSearchAction(visible = showClear) {
+                IconButton(
+                    onClick = { onQueryChange(TextFieldValue()) }, enabled = showClear,
+                    modifier = Modifier.hideExitingAction(showClear),
+                ) {
                     Icon(painterResource(R.drawable.ic_library_clear), contentDescription = "清除搜索")
                 }
             }
             Box {
+                val active = isActive()
+                var showImport by remember(active) { mutableStateOf(false) }
                 IconButton(onClick = {
                     focus.clearFocus()
                     showImport = true
@@ -228,12 +308,14 @@ private fun LibrarySearchBar(
                     tint = colors.primary,
                     )
                 }
-                DropdownMenu(expanded = showImport, onDismissRequest = { showImport = false }) {
-                    sources.forEach { (label, onImport) ->
-                        DropdownMenuItem(text = { Text(label) }, onClick = {
-                            showImport = false
-                            onImport()
-                        })
+                if (active) {
+                    DropdownMenu(expanded = showImport, onDismissRequest = { showImport = false }) {
+                        sources.forEach { (label, onImport) ->
+                            DropdownMenuItem(text = { Text(label) }, onClick = {
+                                showImport = false
+                                onImport()
+                            })
+                        }
                     }
                 }
             }
@@ -242,15 +324,34 @@ private fun LibrarySearchBar(
 }
 
 @Composable
+private fun AnimatedSearchAction(visible: Boolean, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    AnimatedVisibility(
+        visible = visible,
+        modifier = modifier,
+        enter = fadeIn(tween(SEARCH_ACTION_FADE_MS)),
+        exit = fadeOut(tween(SEARCH_ACTION_FADE_MS)),
+    ) {
+        content()
+    }
+}
+
+private fun Modifier.hideExitingAction(visible: Boolean): Modifier =
+    if (visible) this else focusProperties { canFocus = false }.clearAndSetSemantics { hideFromAccessibility() }
+
+@Composable
 internal fun LibraryBookGrid(
     books: List<BookSummary>,
     covers: ImageLoader,
     onSelect: (String) -> Unit,
     onBookActions: (String) -> Unit,
+    isActive: () -> Boolean,
     contentPadding: PaddingValues = PaddingValues(16.dp),
 ) {
+    val state = rememberLazyGridState()
+    StopScrollWhenHidden(state, isActive)
     LazyVerticalGrid(
         columns = GridCells.Adaptive(132.dp),
+        state = state,
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -297,20 +398,33 @@ private fun LibraryNavigation(tab: LibraryTab, onSelect: (LibraryTab) -> Unit) {
             Row(Modifier.widthIn(max = 440.dp).fillMaxWidth().selectableGroup()) {
                 LibraryTab.entries.forEach { item ->
                     val selected = item == tab
-                    val tint = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant
                     Box(
                         Modifier.weight(1f).heightIn(min = 56.dp).selectable(
                             selected = selected, onClick = { onSelect(item) }, role = Role.Tab,
                         ),
                         contentAlignment = Alignment.Center,
                     ) {
+                        val tint = animateColorAsState(
+                            if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                            tween(LIBRARY_TAB_COLOR_MS), label = "Library tab content",
+                        )
+                        val highlight = animateColorAsState(
+                            if (selected) colors.primaryContainer else colors.primaryContainer.copy(alpha = 0f),
+                            tween(LIBRARY_TAB_COLOR_MS), label = "Library tab highlight",
+                        )
                         Row(
-                            Modifier.background(if (selected) colors.primaryContainer else Color.Transparent, CircleShape)
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            Modifier.drawBehind {
+                                // Color animation only invalidates the paint of the tab.
+                                val radius = minOf(size.width, size.height) / 2
+                                drawRoundRect(highlight.value, cornerRadius = CornerRadius(radius))
+                            }.padding(horizontal = 16.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp),
                         ) {
-                            Icon(painterResource(item.icon), contentDescription = null, modifier = Modifier.size(20.dp), tint = tint)
-                            Text(item.label, color = tint, style = MaterialTheme.typography.labelLarge)
+                            Icon(
+                                painterResource(item.icon), contentDescription = null,
+                                modifier = Modifier.size(20.dp), tint = { tint.value },
+                            )
+                            BasicText(item.label, style = MaterialTheme.typography.labelLarge, color = { tint.value })
                         }
                     }
                 }
