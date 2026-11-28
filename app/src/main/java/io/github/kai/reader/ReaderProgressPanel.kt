@@ -52,12 +52,14 @@ internal fun ChapterProgressPanel(
     onAppearance: () -> Unit,
     onSaveProgress: () -> Unit,
     onChapterList: () -> Unit,
+    enabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    var dragProgress by remember { mutableStateOf<Float?>(null) }
+    var dragProgress by remember(enabled) { mutableStateOf<Float?>(null) }
     val progress = dragProgress ?: current.progress.toFloat()
     val preview = dragProgress?.let { layout.atProgress(it.toDouble()) } ?: current
     val canSeek = layout.scrollablePx > 0
+    val seekEnabled = enabled && canSeek
     val label = if (layout.pageCount == 1 && canSeek) {
         "本章 ${(progress * 100).roundToInt()}%"
     } else {
@@ -82,10 +84,10 @@ internal fun ChapterProgressPanel(
                 value = progress,
                 onValueChange = { dragProgress = it },
                 onValueChangeFinished = {
-                    dragProgress?.let { onSeek(it.toDouble()) }
+                    if (seekEnabled) dragProgress?.let { onSeek(it.toDouble()) }
                     dragProgress = null
                 },
-                enabled = canSeek,
+                enabled = seekEnabled,
                 thumb = { ProgressThumb(canSeek) },
                 track = { DottedProgressTrack(it.value) },
                 modifier = Modifier.fillMaxWidth().semantics {
@@ -94,11 +96,11 @@ internal fun ChapterProgressPanel(
                 },
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                ProgressAction(R.drawable.ic_reader_chapter_start, "跳到章首", enabled = canSeek) { onSeek(0.0) }
-                ProgressAction(R.drawable.ic_reader_quality, "画质", onClick = onAppearance)
-                ProgressAction(R.drawable.ic_reader_save_progress, "保存阅读进度", onClick = onSaveProgress)
-                ProgressAction(R.drawable.ic_reader_chapter_list, "目录", onClick = onChapterList)
-                ProgressAction(R.drawable.ic_reader_chapter_end, "跳到章尾", enabled = canSeek) { onSeek(1.0) }
+                ProgressAction(R.drawable.ic_reader_chapter_start, "跳到章首", seekEnabled) { onSeek(0.0) }
+                ProgressAction(R.drawable.ic_reader_quality, "画质", enabled, onAppearance)
+                ProgressAction(R.drawable.ic_reader_save_progress, "保存阅读进度", enabled, onSaveProgress)
+                ProgressAction(R.drawable.ic_reader_chapter_list, "目录", enabled, onChapterList)
+                ProgressAction(R.drawable.ic_reader_chapter_end, "跳到章尾", seekEnabled) { onSeek(1.0) }
             }
         }
     }
@@ -144,7 +146,7 @@ private fun DottedProgressTrack(progress: Float) {
 }
 
 @Composable
-private fun ProgressAction(@DrawableRes icon: Int, label: String, enabled: Boolean = true, onClick: () -> Unit) {
+private fun ProgressAction(@DrawableRes icon: Int, label: String, enabled: Boolean, onClick: () -> Unit) {
     IconButton(onClick = onClick, enabled = enabled) {
         Icon(painterResource(icon), contentDescription = label)
     }

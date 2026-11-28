@@ -5,6 +5,10 @@ import android.os.SystemClock
 import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -47,6 +51,7 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.FilterQuality
@@ -54,6 +59,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -61,9 +67,12 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -83,6 +92,7 @@ import kotlinx.coroutines.sync.withPermit
 
 private const val PAGE_PREVIEW_WIDTH_PX = 96
 private const val RECENT_STRIP_BYTES = 16 * 1024 * 1024
+private val ControlsTravel = 8.dp
 
 @Composable
 internal fun ReaderScreen(
@@ -113,6 +123,20 @@ internal fun ReaderScreen(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     var controlsVisible by rememberSaveable(chapter.id) { mutableStateOf(false) }
+    val controlsReveal = remember(chapter.id) { Animatable(if (controlsVisible) 1f else 0f) }
+    var retainControlsSpace by remember(chapter.id) { mutableStateOf(controlsVisible) }
+    val showControlsSpace = controlsVisible || retainControlsSpace
+    LaunchedEffect(controlsReveal, controlsVisible) {
+        if (controlsVisible) {
+            retainControlsSpace = true
+            controlsReveal.animateTo(1f, tween(160, easing = LinearOutSlowInEasing))
+        } else if (retainControlsSpace) {
+            controlsReveal.animateTo(0f, tween(120, easing = FastOutLinearInEasing))
+            // Releasing the space recreates the viewport. A new drag may have started during the fade.
+            snapshotFlow { position.viewport?.isMoving == true }.first { !it }
+            if (!controlsVisible) retainControlsSpace = false
+        }
+    }
     var editingAppearance by rememberSaveable { mutableStateOf(false) }
     var previewContrast by rememberSaveable { mutableStateOf<Float?>(null) }
     val shownAppearance = previewContrast?.let(appearance::adjustContrast) ?: appearance
@@ -136,6 +160,10 @@ internal fun ReaderScreen(
     val hideControlsOnScroll = remember(chapter.id) {
         object : NestedScrollConnection {
             private var pendingHide: Job? = null
+
+            fun cancelPendingHide() {
+                pendingHide?.cancel()
+            }
 
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 val isReadingScroll = source == NestedScrollSource.UserInput && available.y != 0f
@@ -165,7 +193,7 @@ internal fun ReaderScreen(
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
         val panelViewport = position.viewport
-        if (controlsVisible) {
+        if (showControlsSpace) {
             val atChapterEnd by remember(panelViewport) {
                 derivedStateOf { panelViewport?.isAtChapterEnd == true }
             }
@@ -175,7 +203,10 @@ internal fun ReaderScreen(
                     next()
                 }
             }
-            ReaderHeader(chapter.name, close, advanceChapter)
+            ReaderHeader(
+                chapter.name, close, advanceChapter, enabled = controlsVisible,
+                modifier = Modifier.readerControlsMotion(controlsReveal.asState(), -ControlsTravel, controlsVisible),
+            )
         }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             val width = constraints.maxWidth
@@ -245,7 +276,10 @@ internal fun ReaderScreen(
                             detectTapGestures(
                                 onPress = { tapStartedAtRest = !currentViewport.isMoving },
                                 onTap = {
-                                    if (tapStartedAtRest && !currentViewport.isMoving) controlsVisible = !controlsVisible
+                                    if (tapStartedAtRest && !currentViewport.isMoving) {
+                                        hideControlsOnScroll.cancelPendingHide()
+                                        controlsVisible = !controlsVisible
+                                    }
                                 },
                             )
                         },
@@ -277,7 +311,7 @@ internal fun ReaderScreen(
                 }
             }
         }
-        if (controlsVisible && panelViewport != null) {
+        if (showControlsSpace && panelViewport != null) {
             ChapterProgressPanel(
                 layout = panelViewport.layout,
                 current = panelViewport.location(),
@@ -292,7 +326,9 @@ internal fun ReaderScreen(
                     persistAnchor()
                     onChapterList()
                 },
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                enabled = controlsVisible,
+                modifier = Modifier.readerControlsMotion(controlsReveal.asState(), ControlsTravel, controlsVisible)
+                    .fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
             )
         }
     }
@@ -433,10 +469,12 @@ private fun ReaderHeader(
     name: String,
     onClose: () -> Unit,
     onNextChapter: (() -> Unit)?,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
 ) {
-    Surface(Modifier.fillMaxWidth()) {
+    Surface(modifier.fillMaxWidth()) {
         Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onClose) { Text("返回") }
+            TextButton(onClick = onClose, enabled = enabled) { Text("返回") }
             Text(
                 name,
                 modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
@@ -445,10 +483,20 @@ private fun ReaderHeader(
                 overflow = TextOverflow.Ellipsis,
             )
             if (onNextChapter != null) {
-                TextButton(onClick = onNextChapter) { Text("下一章", maxLines = 1) }
+                TextButton(onClick = onNextChapter, enabled = enabled) { Text("下一章", maxLines = 1) }
             }
         }
     }
+}
+
+private fun Modifier.readerControlsMotion(reveal: State<Float>, hiddenOffset: Dp, enabled: Boolean): Modifier {
+    // Only the controls' layers move. Measuring intermediate heights would reset the strip viewport.
+    val motion = clipToBounds().graphicsLayer {
+        val progress = reveal.value
+        alpha = progress
+        translationY = hiddenOffset.toPx() * (1f - progress)
+    }
+    return if (enabled) motion else motion.clearAndSetSemantics { hideFromAccessibility() }
 }
 
 private sealed interface StripImage {
