@@ -231,6 +231,7 @@ class MainActivity : ComponentActivity() {
                             text = { Text("清理临时下载的漫画文件。已保存的离线章节和阅读进度会保留。") },
                             confirmButton = { TextButton(onClick = {
                                 clearCacheDialog = false
+                                covers.memoryCache?.clear()
                                 reader.clearOrdinaryCache()
                             }) { Text("清理") } },
                             dismissButton = { TextButton(onClick = { clearCacheDialog = false }) { Text("取消") } },

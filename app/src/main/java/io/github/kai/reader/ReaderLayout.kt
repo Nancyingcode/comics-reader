@@ -50,7 +50,10 @@ internal data class PagePreviewRegion(val top: Double, val bottom: Double) {
     }
 }
 
-internal data class ReaderProgressPreview(val page: ReaderPage, val pageNumber: Int, val region: PagePreviewRegion)
+internal val ReaderPage.prefersTopThumbnail: Boolean
+    get() = width > 0 && height.toLong() * 2 > width.toLong() * 5
+
+internal data class ReaderProgressPreview(val page: ReaderPage, val pageNumber: Int, val region: PagePreviewRegion?)
 
 internal class ReaderLayout(
     pages: List<ReaderPage>,
@@ -129,8 +132,11 @@ internal class ReaderLayout(
         val index = if (atChapterEnd) spans.lastIndex else location.pageNumber - 1
         val span = spans[index]
         // At the end the last page can share the viewport with an earlier top anchor.
+        val useSharedThumbnail = pageCount > 1 && !span.isLongPage && !span.page.prefersTopThumbnail
         val region = if (span.heightPx <= viewportHeightPx) {
-            PagePreviewRegion(0.0, 1.0)
+            PagePreviewRegion(0.0, 1.0).takeIf { span.page.prefersTopThumbnail }
+        } else if (useSharedThumbnail) {
+            null
         } else {
             val top = if (atChapterEnd) scrollablePx - span.startPx else {
                 (location.anchor.fraction * span.heightPx).roundToLong()

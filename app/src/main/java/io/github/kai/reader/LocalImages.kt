@@ -44,6 +44,7 @@ class LocalImages(context: Context) {
     private val cacheDir = context.applicationContext.cacheDir
     private val archives = LocalArchives(resolver, cacheDir)
     internal val remote = RemoteLibrary(context.applicationContext, archives)
+    internal val pageThumbnails = PageThumbnailCache(File(cacheDir, "reader-thumbnails"))
 
     suspend fun open(tree: Uri): LocalChapter = readOn(Dispatchers.IO) { signal ->
         val root = treeRoot(tree, signal)
@@ -93,8 +94,9 @@ class LocalImages(context: Context) {
         maxWidth: Int,
         maxHeight: Int,
         region: PagePreviewRegion?,
-    ): Bitmap = remote.withPreviewFile(chapterId, page) { backed ->
-        thumbnailLocal(backed, maxWidth, maxHeight, region)
+        beforeNetwork: (suspend () -> Unit)?,
+    ): Bitmap = remote.withPreviewFile(chapterId, page, beforeNetwork) { backed ->
+        thumbnailLocal(backed, maxWidth, maxHeight, region, forPage = true, interactive = beforeNetwork != null)
     }
 
     private suspend fun thumbnailLocal(
@@ -102,35 +104,64 @@ class LocalImages(context: Context) {
         maxWidth: Int,
         maxHeight: Int,
         preview: PagePreviewRegion? = null,
+        forPage: Boolean = false,
+        interactive: Boolean = false,
     ): Bitmap {
         require(maxWidth > 0 && maxHeight > 0)
-        return readOn(regionDispatcher, Bitmap::recycle) { signal ->
+        val dispatcher = if (interactive) sliderPreviewDispatcher else regionDispatcher
+        return readOn(dispatcher, Bitmap::recycle) { signal ->
             val location = ArchiveLocation.fromPageId(page.id)
-            val prepared = if (location != null && !page.isArchiveEntryFile) archives.readHeader(location, page, signal)
-            else readHeader(page, signal)
-            if (prepared == null) throw IOException("无法预览图片“${page.name}”")
-
-            // 详情图和封面采用顶部构图，阅读进度预览取目标视口里的区域。
-            val topRows = (prepared.width.toLong() * maxHeight / maxWidth)
-                .coerceIn(1L, prepared.height.toLong()).toInt()
-            val rows = preview?.rows(prepared.height) ?: (0 until topRows)
-            val region = Rect(0, rows.first, prepared.width, rows.last + 1)
-            val targetWidth = ceil(maxHeight.toDouble() * prepared.width / region.height())
-                .toInt().coerceIn(1, maxWidth)
-            val bitmap = decodePage(prepared, region, targetWidth, signal)
-            val scale = minOf(maxWidth.toDouble() / bitmap.width, maxHeight.toDouble() / bitmap.height, 1.0)
-            if (scale == 1.0) bitmap else {
-                try {
-                    val width = (bitmap.width * scale).roundToInt().coerceAtLeast(1)
-                    val height = (bitmap.height * scale).roundToInt().coerceAtLeast(1)
-                    Bitmap.createScaledBitmap(bitmap, width, height, true).also { resized ->
-                        if (resized !== bitmap) bitmap.recycle()
+            val thumbnail = if (location != null && !page.isArchiveEntryFile) {
+                archives.readImageWithHeader(location, page, signal) { prepared, input ->
+                    decodeThumbnail(prepared, maxWidth, maxHeight, preview, forPage, signal) { options ->
+                        BitmapFactory.decodeStream(input, null, options)
                     }
-                } catch (failure: Throwable) {
-                    bitmap.recycle()
-                    throw failure
+                }
+            } else {
+                readHeader(page, signal)?.let { prepared ->
+                    val file = prepared.remoteFile
+                    val decodeFile = file?.let { { options: BitmapFactory.Options -> BitmapFactory.decodeFile(it.path, options) } }
+                    decodeThumbnail(prepared, maxWidth, maxHeight, preview, forPage, signal, decodeFile)
                 }
             }
+            thumbnail ?: throw IOException("无法预览图片“${page.name}”")
+        }
+    }
+
+    private fun decodeThumbnail(
+        page: ReaderPage,
+        maxWidth: Int,
+        maxHeight: Int,
+        preview: PagePreviewRegion?,
+        forPage: Boolean,
+        signal: CancellationSignal,
+        decodeWhole: ((BitmapFactory.Options) -> Bitmap?)?,
+    ): Bitmap {
+        val rows = when {
+            preview != null -> preview.rows(page.height)
+            forPage && !page.prefersTopThumbnail -> 0 until page.height
+            else -> 0 until (page.width.toLong() * maxHeight / maxWidth).coerceIn(1L, page.height.toLong()).toInt()
+        }
+        val region = Rect(0, rows.first, page.width, rows.last + 1)
+        val targetWidth = ceil(maxHeight.toDouble() * page.width / region.height()).toInt().coerceIn(1, maxWidth)
+        val canDecodeWhole = region.height() == page.height && page.width.toLong() * page.height <= MAX_STREAM_BITMAP_PIXELS
+        val bitmap = if (canDecodeWhole && decodeWhole != null) {
+            decodeWhole(bitmapOptions(page.width, page.height, targetWidth))
+                ?: throw IOException("无法解码图片“${page.name}”")
+        } else {
+            decodePage(page, region, targetWidth, signal)
+        }
+        val scale = minOf(maxWidth.toDouble() / bitmap.width, maxHeight.toDouble() / bitmap.height, 1.0)
+        if (scale == 1.0) return bitmap
+        try {
+            val width = (bitmap.width * scale).roundToInt().coerceAtLeast(1)
+            val height = (bitmap.height * scale).roundToInt().coerceAtLeast(1)
+            return Bitmap.createScaledBitmap(bitmap, width, height, true).also { resized ->
+                if (resized !== bitmap) bitmap.recycle()
+            }
+        } catch (failure: Throwable) {
+            bitmap.recycle()
+            throw failure
         }
     }
 
@@ -234,10 +265,7 @@ class LocalImages(context: Context) {
     }
 
     private fun decodePage(page: ReaderPage, region: Rect, targetWidth: Int, signal: CancellationSignal): Bitmap {
-        val options = BitmapFactory.Options().apply {
-            inSampleSize = boundedImageSampleSize(page.width, region.height(), targetWidth)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
+        val options = bitmapOptions(page.width, region.height(), targetWidth)
         val location = ArchiveLocation.fromPageId(page.id)
         if (location != null && !page.isArchiveEntryFile) {
             val isWholePage = region.top == 0 && region.bottom == page.height
@@ -309,6 +337,12 @@ class LocalImages(context: Context) {
 
 private const val MAX_STREAM_BITMAP_PIXELS = 4L * 1024 * 1024
 private val regionDispatcher = Dispatchers.IO.limitedParallelism(2)
+private val sliderPreviewDispatcher = Dispatchers.IO.limitedParallelism(1)
+
+private fun bitmapOptions(width: Int, height: Int, targetWidth: Int): BitmapFactory.Options = BitmapFactory.Options().apply {
+    inSampleSize = boundedImageSampleSize(width, height, targetWidth)
+    inPreferredConfig = Bitmap.Config.ARGB_8888
+}
 
 internal fun validateOfflineImage(file: File, page: ReaderPage, signal: CancellationSignal) {
     signal.throwIfCanceled()

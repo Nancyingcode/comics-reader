@@ -3,6 +3,7 @@ package io.github.kai.reader
 import kotlin.math.roundToLong
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -140,9 +141,9 @@ class ReaderLayoutTest {
     fun seekPreviewUsesTheVisiblePartOfALongPage() {
         val page = ReaderPage("long", "long.png", width = 1000, height = 8000)
         val layout = ReaderLayout(listOf(page), 1000, 1200)
-        val first = layout.progressPreview(layout.atProgress(0.20)).region.rows(page.height)
-        val second = layout.progressPreview(layout.atProgress(0.80)).region.rows(page.height)
-        val end = layout.progressPreview(layout.atProgress(1.0)).region.rows(page.height)
+        val first = checkNotNull(layout.progressPreview(layout.atProgress(0.20)).region).rows(page.height)
+        val second = checkNotNull(layout.progressPreview(layout.atProgress(0.80)).region).rows(page.height)
+        val end = checkNotNull(layout.progressPreview(layout.atProgress(1.0)).region).rows(page.height)
 
         assertTrue(first.first >= 1360 && first.last < 2560)
         assertTrue(second.first >= 5440 && second.last < 6640)
@@ -160,7 +161,18 @@ class ReaderLayoutTest {
         val preview = layout.progressPreview(end)
         assertEquals(last.id, preview.page.id)
         assertEquals(2, preview.pageNumber)
-        assertEquals(0 until last.height, preview.region.rows(last.height))
+        assertNull(preview.region)
+    }
+
+    @Test
+    fun regularSeekPreviewReusesThePageThumbnailAcrossOffsets() {
+        val pages = (1..4).map { ReaderPage("page-$it", "$it.png", width = 1000, height = 1500) }
+        val layout = ReaderLayout(pages, 1000, 1200)
+        val early = layout.atAnchor(ReadingAnchor("page-2", 0.1))
+        val late = layout.atAnchor(ReadingAnchor("page-2", 0.65))
+
+        assertEquals(layout.progressPreview(early), layout.progressPreview(late))
+        assertNull(layout.progressPreview(early).region)
     }
 
     @Test

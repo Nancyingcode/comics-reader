@@ -59,6 +59,18 @@ internal class LocalArchives(private val resolver: ContentResolver, cacheDir: Fi
         zip.readEntry(zip.pageEntry(location, page), signal, read)
     }
 
+    fun <T> readImageWithHeader(
+        location: ArchiveLocation,
+        page: ReaderPage,
+        signal: CancellationSignal,
+        read: (ReaderPage, InputStream) -> T,
+    ): T? = usePageZip(location, page, signal) { zip ->
+        val entry = zip.pageEntry(location, page)
+        val prepared = readHeader(zip, entry, page, signal) ?: return@usePageZip null
+        // A whole-page thumbnail can decode from this same entry without reopening the central directory.
+        zip.readEntry(entry, signal) { read(prepared, it) }
+    }
+
     fun openImage(location: ArchiveLocation, page: ReaderPage, signal: CancellationSignal): ParcelFileDescriptor {
         val version = checkNotNull(page.archiveVersion)
         val localKey = "${page.id}:$version"
@@ -85,8 +97,14 @@ internal class LocalArchives(private val resolver: ContentResolver, cacheDir: Fi
         location: ArchiveLocation,
         page: ReaderPage,
         signal: CancellationSignal,
+    ): ReaderPage? = readHeader(zip, zip.pageEntry(location, page), page, signal)
+
+    private fun readHeader(
+        zip: ZipFile,
+        entry: ZipArchiveEntry,
+        page: ReaderPage,
+        signal: CancellationSignal,
     ): ReaderPage? {
-        val entry = zip.pageEntry(location, page)
         val bounds = zip.readEntry(entry, signal) { input -> readImageBounds(input.buffered()) } ?: return null
         return page.copy(
             width = bounds.width,
