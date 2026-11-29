@@ -36,6 +36,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -196,10 +198,10 @@ private fun BookPreviewGrid(
         val columns = ((maxWidth - 22.dp) / 142.dp).toInt().coerceAtLeast(3)
         val pages = key(book.indexedAt, chapter?.sourceVersion) {
             rememberPreviewItems(
-                pageCount, blockSize = columns * 2, position = LibraryPage::position,
+                pageCount, blockSize = columns * 4, position = LibraryPage::position,
                 visibleRange = {
                     val first = (gridState.firstVisibleItemIndex - FIRST_GRID_PAGE).coerceAtLeast(0)
-                    val last = gridState.layoutInfo.visibleItemsInfo.maxOfOrNull { it.index } ?: gridState.firstVisibleItemIndex
+                    val last = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: gridState.firstVisibleItemIndex
                     first..maxOf(first, last - FIRST_GRID_PAGE)
                 },
                 load = { start, end ->
@@ -227,13 +229,16 @@ private fun BookPreviewGrid(
             contentPadding = PaddingValues(16.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            item(key = "book", span = { GridItemSpan(maxLineSpan) }) {
+            item(key = "book", contentType = "overview", span = { GridItemSpan(maxLineSpan) }) {
                 Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     header(pages.failed) { pages.retry++ }
                 }
             }
             items(pageCount, key = { it }) { position ->
-                val page = pages.entries[position]
+                // Moving the metadata window should only recompose tiles whose own row changed.
+                val page = remember(pages, position) {
+                    derivedStateOf(structuralEqualityPolicy()) { pages.entries[position] }
+                }.value
                 val number = position + 1
                 val current = chapter?.lastPageNumber == number
                 PageTile(
@@ -268,7 +273,7 @@ private fun PageTile(
         if (page == null) {
             Box(frame.background(MaterialTheme.colorScheme.surfaceVariant, shape))
         } else {
-            PageThumbnail(page.image.readerPage(), page.chapterId, indexedAt, covers, frame, canRetry = true)
+            PageThumbnail(remember(page.image) { page.image.readerPage() }, page.chapterId, indexedAt, covers, frame)
         }
         Text(
             number.toString(), style = MaterialTheme.typography.bodyMedium,
