@@ -194,6 +194,9 @@ private fun ProgressPreviewPopup(
     val position = remember(density, progress) {
         with(density) { ProgressPreviewPosition(progress, (ProgressThumbWidth / 2).roundToPx(), 12.dp.roundToPx()) }
     }
+    val readyBitmap = alreadyDecoded ?: remember(target, chapterId, indexedAt, thumbnails) {
+        if (target.region == null) thumbnails.cachedPageThumbnail(target.page, chapterId, indexedAt) else null
+    }
     Popup(
         popupPositionProvider = position,
         properties = PopupProperties(focusable = false, dismissOnBackPress = false, dismissOnClickOutside = false),
@@ -207,19 +210,20 @@ private fun ProgressPreviewPopup(
         ) {
             Column(Modifier.padding(5.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 val frame = Modifier.fillMaxWidth().height(146.dp)
-                if (alreadyDecoded == null) {
-                    PageThumbnail(target.page, chapterId, indexedAt, thumbnails, frame, target.region, colorFilter)
+                if (readyBitmap == null) {
+                    PageThumbnail(target.page, chapterId, indexedAt, thumbnails, frame, target.region, colorFilter,
+                        seekPreview = true)
                 } else {
                     Canvas(frame) {
-                        val rows = target.region.rows(alreadyDecoded.height)
+                        val rows = target.region?.rows(readyBitmap.height) ?: (0 until readyBitmap.height)
                         val rowCount = rows.last - rows.first + 1
-                        val scale = minOf(size.width / alreadyDecoded.width, size.height / rowCount)
-                        val width = (alreadyDecoded.width * scale).roundToInt().coerceAtLeast(1)
+                        val scale = minOf(size.width / readyBitmap.width, size.height / rowCount)
+                        val width = (readyBitmap.width * scale).roundToInt().coerceAtLeast(1)
                         val height = (rowCount * scale).roundToInt().coerceAtLeast(1)
                         drawImage(
-                            alreadyDecoded,
+                            readyBitmap,
                             srcOffset = IntOffset(0, rows.first),
-                            srcSize = IntSize(alreadyDecoded.width, rowCount),
+                            srcSize = IntSize(readyBitmap.width, rowCount),
                             dstOffset = IntOffset((size.width.toInt() - width) / 2, (size.height.toInt() - height) / 2),
                             dstSize = IntSize(width, height),
                             colorFilter = colorFilter,

@@ -19,15 +19,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import coil3.BitmapImage
 import coil3.ImageLoader
 import coil3.asImage
 import coil3.compose.AsyncImage
 import coil3.decode.DataSource
 import coil3.fetch.Fetcher
 import coil3.fetch.ImageFetchResult
+import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
@@ -39,27 +43,47 @@ private data class ThumbnailRequest(
     val height: Int,
     val chapterId: String?,
     val region: PagePreviewRegion?,
+    val seekPreview: Boolean,
+    val cacheKey: String,
 )
 
+private const val PAGE_THUMBNAIL_WIDTH = 224
+private const val PAGE_THUMBNAIL_HEIGHT = 374
+
 internal fun coverImageLoader(context: Context, images: LocalImages): ImageLoader {
-    val gridSlots = Semaphore(2)
+    // Keep several transfers in flight while image decoding retains its separate concurrency limit.
+    val gridSlots = Semaphore(4)
     val seekSlot = Semaphore(1)
     val factory = Fetcher.Factory<ThumbnailRequest> { request, _, _ ->
         Fetcher {
-            val (page, width, height, chapterId, region) = request
-            val bitmap = when {
-                chapterId == null -> images.thumbnail(page, width, height)
-                region == null -> gridSlots.withPermit { images.preview(chapterId, page, width, height, null) }
-                else -> {
-                    // Cache hits are immediate. Delay a new read so fast sweeps can skip intermediate pages.
-                    delay(55)
-                    seekSlot.withPermit { images.preview(chapterId, page, width, height, region) }
-                }
+            val (page, width, height, chapterId, region, seekPreview, cacheKey) = request
+            val cache = images.pageThumbnails
+            val generation = cache.generation.takeIf { chapterId != null && region == null }
+            val cached = if (generation != null) cache.read(cacheKey) else null
+            val bitmap = cached ?: if (chapterId == null) {
+                images.thumbnail(page, width, height)
+            } else {
+                val slot = if (seekPreview) seekSlot else gridSlots
+                val beforeNetwork = if (seekPreview) suspend { delay(32) } else null
+                slot.withPermit { images.preview(chapterId, page, width, height, region, beforeNetwork) }
             }
-            ImageFetchResult(bitmap.asImage(), isSampled = true, dataSource = DataSource.DISK)
+            if (cached == null && generation != null) cache.remember(cacheKey, bitmap, generation)
+            ImageFetchResult(bitmap.asImage(shareable = true), isSampled = true, dataSource = DataSource.DISK)
         }
     }
     return ImageLoader.Builder(context.applicationContext).components { add(factory) }.build()
+}
+
+internal fun ImageLoader.cachedPageThumbnail(page: ReaderPage, chapterId: String, indexedAt: Long): ImageBitmap? {
+    val key = thumbnailKey(page, chapterId, indexedAt, PAGE_THUMBNAIL_WIDTH, PAGE_THUMBNAIL_HEIGHT, null)
+    val cached = memoryCache?.get(MemoryCache.Key(key))?.image as? BitmapImage
+    return cached?.bitmap?.asImageBitmap()
+}
+
+private fun thumbnailKey(page: ReaderPage, chapterId: String?, indexedAt: Long, width: Int, height: Int, region: PagePreviewRegion?): String {
+    // The remote edition identifies every entry already. Local archives can also supply a CRC after opening.
+    val version = page.remoteVersion ?: page.archiveVersion
+    return "$chapterId/${page.id}/$version/$indexedAt/${width}x$height/$region"
 }
 
 @Composable
@@ -82,8 +106,9 @@ internal fun PageThumbnail(
     region: PagePreviewRegion? = null,
     colorFilter: ColorFilter? = null,
     canRetry: Boolean = false,
+    seekPreview: Boolean = false,
 ) {
-    Thumbnail(page, indexedAt, loader, modifier, null, chapterId, region, colorFilter, canRetry)
+    Thumbnail(page, indexedAt, loader, modifier, null, chapterId, region, colorFilter, canRetry, seekPreview)
 }
 
 @Composable
@@ -97,17 +122,21 @@ private fun Thumbnail(
     region: PagePreviewRegion? = null,
     colorFilter: ColorFilter? = null,
     canRetry: Boolean = false,
+    seekPreview: Boolean = false,
     contentScale: ContentScale = ContentScale.Fit,
 ) {
     BoxWithConstraints(
         modifier.clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant)
     ) {
-        val width = constraints.maxWidth.coerceAtLeast(1)
-        val height = constraints.maxHeight.coerceAtLeast(1)
+        val useSharedThumbnail = chapterId != null && region == null
+        val width = if (useSharedThumbnail) PAGE_THUMBNAIL_WIDTH else constraints.maxWidth.coerceAtLeast(1)
+        val height = if (useSharedThumbnail) PAGE_THUMBNAIL_HEIGHT else constraints.maxHeight.coerceAtLeast(1)
         val context = LocalContext.current
-        val data = remember(page, width, height, chapterId, region) { ThumbnailRequest(page, width, height, chapterId, region) }
-        val cacheKey = remember(data, indexedAt) {
-            "${page.id}/${page.remoteVersion}/${page.archiveVersion}/$indexedAt/${width}x$height/$region"
+        val cacheKey = remember(page.id, page.remoteVersion, page.archiveVersion, chapterId, indexedAt, width, height, region) {
+            thumbnailKey(page, chapterId, indexedAt, width, height, region)
+        }
+        val data = remember(page, cacheKey, seekPreview) {
+            ThumbnailRequest(page, width, height, chapterId, region, seekPreview, cacheKey)
         }
         var attempt by remember(cacheKey) { mutableIntStateOf(0) }
         val request = remember(context, data, cacheKey, attempt) {

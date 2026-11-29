@@ -319,6 +319,7 @@ internal class LibraryRepository private constructor(context: Context) {
     }
 
     suspend fun clearOrdinaryCache() {
+        images.pageThumbnails.clear()
         remote.clearCache()
     }
 
