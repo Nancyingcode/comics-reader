@@ -11,6 +11,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -20,10 +22,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil3.BitmapImage
 import coil3.ImageLoader
@@ -35,6 +40,8 @@ import coil3.fetch.Fetcher
 import coil3.fetch.ImageFetchResult
 import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
+import coil3.request.SuccessResult
+import kotlin.math.roundToInt
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
@@ -123,7 +130,7 @@ internal fun BookCover(
     BoxWithConstraints(modifier.thumbnailFrame()) {
         ThumbnailContent(
             book.cover, null, book.indexedAt, loader, constraints.maxWidth.coerceAtLeast(1),
-            constraints.maxHeight.coerceAtLeast(1), "${book.name}封面", contentScale, canRetry = false,
+            constraints.maxHeight.coerceAtLeast(1), "${book.name}封面", contentScale,
         )
     }
 }
@@ -135,11 +142,45 @@ internal fun PageThumbnail(
     indexedAt: Long,
     loader: ImageLoader,
     modifier: Modifier,
+    deferGridLoads: () -> Boolean,
 ) {
-    // Grid images have a fixed decode size, so each scrolling cell can use an ordinary layout.
-    Box(modifier.thumbnailFrame(), contentAlignment = Alignment.Center) {
-        ThumbnailContent(page, chapterId, indexedAt, loader, PAGE_THUMBNAIL_WIDTH, PAGE_THUMBNAIL_HEIGHT,
-            null, ContentScale.Fit, canRetry = true)
+    val cacheKey = remember(page, chapterId, indexedAt) {
+        thumbnailKey(page, chapterId, indexedAt, PAGE_THUMBNAIL_WIDTH, PAGE_THUMBNAIL_HEIGHT, null)
+    }
+    key(cacheKey, loader) {
+        val hit = remember { loader.cachedThumbnail(cacheKey) }
+        var bitmap by remember { mutableStateOf(hit) }
+        // A completed page only invalidates drawing; adjacent tiles need no new composition or layout.
+        Box(modifier.thumbnailFrame().drawBehind {
+            val image = bitmap ?: return@drawBehind
+            val scale = minOf(size.width / image.width, size.height / image.height)
+            val width = (scale * image.width).roundToInt()
+            val height = (scale * image.height).roundToInt()
+            if (width > 0 && height > 0) {
+                drawImage(image, dstSize = IntSize(width, height),
+                    dstOffset = IntOffset(((size.width - width) / 2).roundToInt(), ((size.height - height) / 2).roundToInt()))
+            }
+        }, contentAlignment = Alignment.Center) {
+            if (hit != null) return@Box
+            var admitted by remember { mutableStateOf(!deferGridLoads()) }
+            if (!admitted) {
+                if (deferGridLoads()) return@Box
+                SideEffect { admitted = true }
+            }
+            val context = LocalContext.current
+            var attempt by remember { mutableIntStateOf(0) }
+            var failed by remember { mutableStateOf(false) }
+            LaunchedEffect(attempt) {
+                failed = false
+                val request = ThumbnailRequest(page, PAGE_THUMBNAIL_WIDTH, PAGE_THUMBNAIL_HEIGHT,
+                    chapterId, null, false, cacheKey)
+                val result = loader.execute(request.imageRequest(context)) as? SuccessResult
+                val decoded = result?.image as? BitmapImage
+                bitmap = decoded?.bitmap?.asImageBitmap()
+                failed = decoded == null
+            }
+            if (failed) TextButton(onClick = { attempt++ }) { Text("重试") }
+        }
     }
 }
 
@@ -157,7 +198,6 @@ private fun ThumbnailContent(
     height: Int,
     description: String?,
     contentScale: ContentScale,
-    canRetry: Boolean,
 ) {
     val cacheKey = remember(page.id, page.remoteVersion, page.archiveVersion, chapterId, indexedAt, width, height) {
         thumbnailKey(page, chapterId, indexedAt, width, height, null)
@@ -167,19 +207,10 @@ private fun ThumbnailContent(
         Image(hit, description, Modifier.fillMaxSize(), contentScale = contentScale)
         return
     }
-    var attempt by remember(cacheKey) { mutableIntStateOf(0) }
     val context = LocalContext.current
-    val request = remember(context, page, cacheKey, attempt) {
+    val request = remember(context, page, cacheKey) {
         ThumbnailRequest(page, width, height, chapterId, null, false, cacheKey).imageRequest(context)
     }
-    key(cacheKey, attempt) {
-        var failed by remember { mutableStateOf(false) }
-        AsyncImage(
-            model = request, imageLoader = loader, contentDescription = description, contentScale = contentScale,
-            modifier = Modifier.fillMaxSize(), onError = { failed = true },
-        )
-        if (failed && canRetry) {
-            TextButton(onClick = { attempt++ }) { Text("重试") }
-        }
-    }
+    AsyncImage(model = request, imageLoader = loader, contentDescription = description,
+        contentScale = contentScale, modifier = Modifier.fillMaxSize())
 }
