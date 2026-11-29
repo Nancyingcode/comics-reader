@@ -112,7 +112,7 @@ class LocalImages(context: Context) {
         return readOn(dispatcher, Bitmap::recycle) { signal ->
             val location = ArchiveLocation.fromPageId(page.id)
             val thumbnail = if (location != null && !page.isArchiveEntryFile) {
-                archives.readImageWithHeader(location, page, signal) { prepared, input ->
+                archives.readImageWithHeader(location, page, signal, shareDirectory = forPage && !interactive) { prepared, input ->
                     decodeThumbnail(prepared, maxWidth, maxHeight, preview, forPage, signal) { options ->
                         BitmapFactory.decodeStream(input, null, options)
                     }

@@ -1,7 +1,9 @@
 package io.github.kai.reader
 
 import android.content.Context
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,7 +20,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -75,6 +76,10 @@ internal fun coverImageLoader(context: Context, images: LocalImages): ImageLoade
 
 internal fun ImageLoader.cachedPageThumbnail(page: ReaderPage, chapterId: String, indexedAt: Long): ImageBitmap? {
     val key = thumbnailKey(page, chapterId, indexedAt, PAGE_THUMBNAIL_WIDTH, PAGE_THUMBNAIL_HEIGHT, null)
+    return cachedThumbnail(key)
+}
+
+private fun ImageLoader.cachedThumbnail(key: String): ImageBitmap? {
     val cached = memoryCache?.get(MemoryCache.Key(key))?.image as? BitmapImage
     return cached?.bitmap?.asImageBitmap()
 }
@@ -115,7 +120,12 @@ internal fun BookCover(
     modifier: Modifier,
     contentScale: ContentScale = ContentScale.Fit,
 ) {
-    Thumbnail(book.cover, book.indexedAt, loader, modifier, "${book.name}封面", contentScale = contentScale)
+    BoxWithConstraints(modifier.thumbnailFrame()) {
+        ThumbnailContent(
+            book.cover, null, book.indexedAt, loader, constraints.maxWidth.coerceAtLeast(1),
+            constraints.maxHeight.coerceAtLeast(1), "${book.name}封面", contentScale, canRetry = false,
+        )
+    }
 }
 
 @Composable
@@ -125,57 +135,51 @@ internal fun PageThumbnail(
     indexedAt: Long,
     loader: ImageLoader,
     modifier: Modifier,
-    region: PagePreviewRegion? = null,
-    colorFilter: ColorFilter? = null,
-    canRetry: Boolean = false,
 ) {
-    Thumbnail(page, indexedAt, loader, modifier, null, chapterId, region, colorFilter, canRetry)
+    // Grid images have a fixed decode size, so each scrolling cell can use an ordinary layout.
+    Box(modifier.thumbnailFrame(), contentAlignment = Alignment.Center) {
+        ThumbnailContent(page, chapterId, indexedAt, loader, PAGE_THUMBNAIL_WIDTH, PAGE_THUMBNAIL_HEIGHT,
+            null, ContentScale.Fit, canRetry = true)
+    }
 }
 
 @Composable
-private fun Thumbnail(
+private fun Modifier.thumbnailFrame() =
+    clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant)
+
+@Composable
+private fun ThumbnailContent(
     page: ReaderPage,
+    chapterId: String?,
     indexedAt: Long,
     loader: ImageLoader,
-    modifier: Modifier,
+    width: Int,
+    height: Int,
     description: String?,
-    chapterId: String? = null,
-    region: PagePreviewRegion? = null,
-    colorFilter: ColorFilter? = null,
-    canRetry: Boolean = false,
-    contentScale: ContentScale = ContentScale.Fit,
+    contentScale: ContentScale,
+    canRetry: Boolean,
 ) {
-    BoxWithConstraints(
-        modifier.clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant)
-    ) {
-        val useSharedThumbnail = chapterId != null && region == null
-        val width = if (useSharedThumbnail) PAGE_THUMBNAIL_WIDTH else constraints.maxWidth.coerceAtLeast(1)
-        val height = if (useSharedThumbnail) PAGE_THUMBNAIL_HEIGHT else constraints.maxHeight.coerceAtLeast(1)
-        val context = LocalContext.current
-        val cacheKey = remember(page.id, page.remoteVersion, page.archiveVersion, chapterId, indexedAt, width, height, region) {
-            thumbnailKey(page, chapterId, indexedAt, width, height, region)
-        }
-        val data = remember(page, cacheKey) {
-            ThumbnailRequest(page, width, height, chapterId, region, false, cacheKey)
-        }
-        var attempt by remember(cacheKey) { mutableIntStateOf(0) }
-        val request = remember(context, data, cacheKey, attempt) {
-            data.imageRequest(context)
-        }
-        key(cacheKey, attempt) {
-            var failed by remember { mutableStateOf(false) }
-            AsyncImage(
-                model = request,
-                imageLoader = loader,
-                contentDescription = description,
-                contentScale = contentScale,
-                colorFilter = colorFilter,
-                modifier = Modifier.fillMaxSize(),
-                onError = { failed = true },
-            )
-            if (failed && canRetry) {
-                TextButton(onClick = { attempt++ }, modifier = Modifier.align(Alignment.Center)) { Text("重试") }
-            }
+    val cacheKey = remember(page.id, page.remoteVersion, page.archiveVersion, chapterId, indexedAt, width, height) {
+        thumbnailKey(page, chapterId, indexedAt, width, height, null)
+    }
+    val hit = remember(cacheKey, loader) { loader.cachedThumbnail(cacheKey) }
+    if (hit != null) {
+        Image(hit, description, Modifier.fillMaxSize(), contentScale = contentScale)
+        return
+    }
+    var attempt by remember(cacheKey) { mutableIntStateOf(0) }
+    val context = LocalContext.current
+    val request = remember(context, page, cacheKey, attempt) {
+        ThumbnailRequest(page, width, height, chapterId, null, false, cacheKey).imageRequest(context)
+    }
+    key(cacheKey, attempt) {
+        var failed by remember { mutableStateOf(false) }
+        AsyncImage(
+            model = request, imageLoader = loader, contentDescription = description, contentScale = contentScale,
+            modifier = Modifier.fillMaxSize(), onError = { failed = true },
+        )
+        if (failed && canRetry) {
+            TextButton(onClick = { attempt++ }) { Text("重试") }
         }
     }
 }

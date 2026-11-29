@@ -30,6 +30,7 @@ import org.apache.commons.compress.archivers.zip.ZipFile
 internal class LocalArchives(private val resolver: ContentResolver, cacheDir: File) {
     private val packages = ArchiveFileCache(File(cacheDir, "reader-archives"), 1024 * MEBIBYTE, 4, packageLock)
     private val images = ArchiveFileCache(File(cacheDir, "reader-archive-images"), 128 * MEBIBYTE, 12, imageLock)
+    private val thumbnailBatches = mutableMapOf<Pair<Uri, SourceRevision>, ThumbnailBatch>()
 
     fun clearImageCache(signal: CancellationSignal) = images.clear(signal)
 
@@ -63,12 +64,59 @@ internal class LocalArchives(private val resolver: ContentResolver, cacheDir: Fi
         location: ArchiveLocation,
         page: ReaderPage,
         signal: CancellationSignal,
+        shareDirectory: Boolean,
         read: (ReaderPage, InputStream) -> T,
-    ): T? = usePageZip(location, page, signal) { zip ->
-        val entry = zip.pageEntry(location, page)
-        val prepared = readHeader(zip, entry, page, signal) ?: return@usePageZip null
-        // A whole-page thumbnail can decode from this same entry without reopening the central directory.
-        zip.readEntry(entry, signal) { read(prepared, it) }
+    ): T? {
+        fun decode(zip: ZipFile): T? {
+            val entry = zip.pageEntry(location, page)
+            val prepared = readHeader(zip, entry, page, signal) ?: return null
+            return zip.readEntry(entry, signal) { read(prepared, it) }
+        }
+        if (!shareDirectory || page.remoteFile != null) return usePageZip(location, page, signal, ::decode)
+        val uri = Uri.parse(location.sourceUri)
+        val revision = sourceRevision(uri, signal) ?: return usePageZip(location, page, signal, ::decode)
+        val key = uri to revision
+        val batch = synchronized(thumbnailBatches) {
+            thumbnailBatches.getOrPut(key) { ThumbnailBatch() }.also { it.users++ }
+        }
+        try {
+            // The ZIP cursor is shared only between overlapping grid requests for the same source revision.
+            synchronized(batch) {
+                signal.throwIfCanceled()
+                batch.current = signal
+                try {
+                    val zip = batch.zip ?: run {
+                        val channel = openSource(uri, signal, false, revision) { batch.current?.throwIfCanceled() }
+                        try {
+                            openCentralDirectory(channel).also { batch.zip = it }
+                        } catch (failure: Throwable) {
+                            channel.close()
+                            throw failure
+                        }
+                    }
+                    return decode(zip)
+                } catch (failure: Throwable) {
+                    // A cancelled read can interrupt local-header resolution on this cursor.
+                    val invalid = batch.zip
+                    batch.zip = null
+                    invalid?.close()
+                    throw failure
+                } finally {
+                    batch.current = null
+                }
+            }
+        } finally {
+            val last = synchronized(thumbnailBatches) {
+                if (--batch.users == 0) thumbnailBatches.remove(key) else null
+            }
+            last?.zip?.close()
+        }
+    }
+
+    private class ThumbnailBatch {
+        var users = 0
+        var zip: ZipFile? = null
+        var current: CancellationSignal? = null
     }
 
     fun openImage(location: ArchiveLocation, page: ReaderPage, signal: CancellationSignal): ParcelFileDescriptor {
@@ -132,11 +180,14 @@ internal class LocalArchives(private val resolver: ContentResolver, cacheDir: Fi
     ): T = page.remoteFile?.let { useFileZip(it, signal, read) }
         ?: useZip(Uri.parse(location.sourceUri), signal, read = read)
 
-    private fun openSource(uri: Uri, signal: CancellationSignal, refreshSource: Boolean): SeekableByteChannel {
-        val revision = sourceRevision(uri, signal)
+    private fun openSource(
+        uri: Uri, signal: CancellationSignal, refreshSource: Boolean,
+        revision: SourceRevision? = sourceRevision(uri, signal),
+        checkRead: () -> Unit = signal::throwIfCanceled,
+    ): SeekableByteChannel {
         val key = "$uri\n${revision?.let { "${it.size}:${it.modified}" } ?: processRevision}"
         val openCachedChannel = { file: File ->
-            ArchiveSliceChannel(file.inputStream(), 0L, file.length(), signal::throwIfCanceled)
+            ArchiveSliceChannel(file.inputStream(), 0L, file.length(), checkRead)
         }
         if (!refreshSource) {
             // 已暂存的管道无需让提供方为每个条目重新开流。查询版本时仍由 SAF 校验读权限。
@@ -150,7 +201,7 @@ internal class LocalArchives(private val resolver: ContentResolver, cacheDir: Fi
             val length = seekableLength(asset, stream)
             if (length != null) {
                 ownsStream = false
-                return ArchiveSliceChannel(stream, asset.startOffset, length, signal::throwIfCanceled)
+                return ArchiveSliceChannel(stream, asset.startOffset, length, checkRead)
             }
 
             // 缺少可靠版本的来源只在本进程复用。手动重导会重新获取原包，以识别同路径换包。
