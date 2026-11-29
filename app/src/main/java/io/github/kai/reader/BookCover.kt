@@ -28,12 +28,12 @@ import coil3.BitmapImage
 import coil3.ImageLoader
 import coil3.asImage
 import coil3.compose.AsyncImage
+import coil3.compose.rememberAsyncImagePainter
 import coil3.decode.DataSource
 import coil3.fetch.Fetcher
 import coil3.fetch.ImageFetchResult
 import coil3.memory.MemoryCache
 import coil3.request.ImageRequest
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
@@ -64,8 +64,7 @@ internal fun coverImageLoader(context: Context, images: LocalImages): ImageLoade
                 images.thumbnail(page, width, height)
             } else {
                 val slot = if (seekPreview) seekSlot else gridSlots
-                val beforeNetwork = if (seekPreview) suspend { delay(32) } else null
-                slot.withPermit { images.preview(chapterId, page, width, height, region, beforeNetwork) }
+                slot.withPermit { images.preview(chapterId, page, width, height, region, seekPreview) }
             }
             if (cached == null && generation != null) cache.remember(cacheKey, bitmap, generation)
             ImageFetchResult(bitmap.asImage(shareable = true), isSampled = true, dataSource = DataSource.DISK)
@@ -87,6 +86,29 @@ private fun thumbnailKey(page: ReaderPage, chapterId: String?, indexedAt: Long, 
 }
 
 @Composable
+internal fun rememberSeekPreviewPainter(
+    target: ReaderProgressPreview,
+    chapterId: String,
+    indexedAt: Long,
+    loader: ImageLoader,
+    cropWidth: Int,
+    cropHeight: Int,
+) = key(target, chapterId, indexedAt, cropWidth, cropHeight, loader) {
+    val context = LocalContext.current
+    val request = remember(context) {
+        val width = if (target.region == null) PAGE_THUMBNAIL_WIDTH else cropWidth
+        val height = if (target.region == null) PAGE_THUMBNAIL_HEIGHT else cropHeight
+        val cacheKey = thumbnailKey(target.page, chapterId, indexedAt, width, height, target.region)
+        val data = ThumbnailRequest(target.page, width, height, chapterId, target.region, true, cacheKey)
+        data.imageRequest(context)
+    }
+    rememberAsyncImagePainter(request, loader)
+}
+
+private fun ThumbnailRequest.imageRequest(context: Context): ImageRequest =
+    ImageRequest.Builder(context).data(this).size(width, height).memoryCacheKey(cacheKey).build()
+
+@Composable
 internal fun BookCover(
     book: BookSummary,
     loader: ImageLoader,
@@ -106,9 +128,8 @@ internal fun PageThumbnail(
     region: PagePreviewRegion? = null,
     colorFilter: ColorFilter? = null,
     canRetry: Boolean = false,
-    seekPreview: Boolean = false,
 ) {
-    Thumbnail(page, indexedAt, loader, modifier, null, chapterId, region, colorFilter, canRetry, seekPreview)
+    Thumbnail(page, indexedAt, loader, modifier, null, chapterId, region, colorFilter, canRetry)
 }
 
 @Composable
@@ -122,7 +143,6 @@ private fun Thumbnail(
     region: PagePreviewRegion? = null,
     colorFilter: ColorFilter? = null,
     canRetry: Boolean = false,
-    seekPreview: Boolean = false,
     contentScale: ContentScale = ContentScale.Fit,
 ) {
     BoxWithConstraints(
@@ -135,16 +155,12 @@ private fun Thumbnail(
         val cacheKey = remember(page.id, page.remoteVersion, page.archiveVersion, chapterId, indexedAt, width, height, region) {
             thumbnailKey(page, chapterId, indexedAt, width, height, region)
         }
-        val data = remember(page, cacheKey, seekPreview) {
-            ThumbnailRequest(page, width, height, chapterId, region, seekPreview, cacheKey)
+        val data = remember(page, cacheKey) {
+            ThumbnailRequest(page, width, height, chapterId, region, false, cacheKey)
         }
         var attempt by remember(cacheKey) { mutableIntStateOf(0) }
         val request = remember(context, data, cacheKey, attempt) {
-            ImageRequest.Builder(context)
-                .data(data)
-                .size(width, height)
-                .memoryCacheKey(cacheKey)
-                .build()
+            data.imageRequest(context)
         }
         key(cacheKey, attempt) {
             var failed by remember { mutableStateOf(false) }

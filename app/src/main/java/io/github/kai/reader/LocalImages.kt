@@ -94,9 +94,9 @@ class LocalImages(context: Context) {
         maxWidth: Int,
         maxHeight: Int,
         region: PagePreviewRegion?,
-        beforeNetwork: (suspend () -> Unit)?,
-    ): Bitmap = remote.withPreviewFile(chapterId, page, beforeNetwork) { backed ->
-        thumbnailLocal(backed, maxWidth, maxHeight, region, forPage = true, interactive = beforeNetwork != null)
+        interactive: Boolean,
+    ): Bitmap = remote.withPreviewFile(chapterId, page) { backed ->
+        thumbnailLocal(backed, maxWidth, maxHeight, region, forPage = true, interactive = interactive)
     }
 
     private suspend fun thumbnailLocal(
