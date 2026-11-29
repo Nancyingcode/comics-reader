@@ -1,5 +1,6 @@
 package io.github.kai.reader
 
+import android.os.SystemClock
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,10 +21,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -52,6 +50,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.CollectionInfo
+import androidx.compose.ui.semantics.CollectionItemInfo
+import androidx.compose.ui.semantics.collectionInfo
+import androidx.compose.ui.semantics.collectionItemInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -60,8 +62,11 @@ import androidx.compose.ui.unit.dp
 import coil3.ImageLoader
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 
 private fun BookSummary.pageCaption(): String = if (unindexedChapterCount == 0) {
     "$chapterCount 章 · $pageCount 页"
@@ -180,7 +185,8 @@ private fun BookOverview(
     }
 }
 
-private const val FIRST_GRID_PAGE = 1
+private const val FIRST_PAGE_ROW = 1
+private const val FAST_ROW_INTERVAL_MS = 160L
 
 @Composable
 private fun BookPreviewGrid(
@@ -192,17 +198,38 @@ private fun BookPreviewGrid(
 ) {
     val chapter = preview?.chapter
     val pageCount = if (preview == null || preview.needsArchiveDownload) 0 else preview.chapter.pageCount
-    val gridState = rememberLazyGridState()
+    val listState = rememberLazyListState()
+    var deferGridLoads by remember(listState) { mutableStateOf(false) }
+    LaunchedEffect(listState) {
+        var previousRowAt: Long? = null
+        // One timer for the grid keeps rows crossed during a fast fling from competing with frame rendering.
+        snapshotFlow { if (listState.isScrollInProgress) listState.firstVisibleItemIndex else null }
+            .collectLatest { row ->
+                val now = SystemClock.uptimeMillis()
+                val fast = row != null && previousRowAt?.let { now - it < FAST_ROW_INTERVAL_MS } == true
+                previousRowAt = if (row == null) null else now
+                deferGridLoads = fast
+                if (fast) {
+                    delay(FAST_ROW_INTERVAL_MS)
+                    deferGridLoads = false
+                }
+            }
+    }
     var firstPageKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var firstPagePosition by rememberSaveable { mutableStateOf<Int?>(null) }
+    var anchorColumns by rememberSaveable { mutableIntStateOf(0) }
     BoxWithConstraints(Modifier.widthIn(max = 900.dp).fillMaxSize()) {
         val columns = ((maxWidth - 22.dp) / 142.dp).toInt().coerceAtLeast(3)
+        val rowCount = if (pageCount == 0) 0 else (pageCount - 1) / columns + 1
         val pages = key(book.indexedAt, chapter?.sourceVersion) {
             rememberPreviewItems(
                 pageCount, blockSize = columns * 4, position = LibraryPage::position,
                 visibleRange = {
-                    val first = (gridState.firstVisibleItemIndex - FIRST_GRID_PAGE).coerceAtLeast(0)
-                    val last = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: gridState.firstVisibleItemIndex
-                    first..maxOf(first, last - FIRST_GRID_PAGE)
+                    if (deferGridLoads) return@rememberPreviewItems null
+                    val firstRow = listState.firstVisibleItemIndex
+                    val lastRow = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: firstRow
+                    val firstPage = (firstRow - FIRST_PAGE_ROW).coerceAtLeast(0) * columns
+                    firstPage..maxOf(firstPage, lastRow * columns - 1)
                 },
                 load = { start, end ->
                     reader.previewPages(book.id, checkNotNull(chapter).id, start, end)
@@ -212,39 +239,62 @@ private fun BookPreviewGrid(
         LaunchedEffect(chapter?.id, chapter?.sourceVersion, book.indexedAt, columns, pageCount) {
             if (chapter == null || pageCount == 0) return@LaunchedEffect
             val anchor = firstPageKey
-            if (anchor != null) {
-                val position = readPreview { reader.previewPagePosition(book.id, chapter.id, anchor) }.getOrNull()
-                val item = position?.plus(FIRST_GRID_PAGE)
-                if (item != null && item != gridState.firstVisibleItemIndex) {
-                    gridState.requestScrollToItem(item, gridState.firstVisibleItemScrollOffset)
-                }
+            val position = anchor?.let { readPreview { reader.previewPagePosition(book.id, chapter.id, it) }.getOrNull() }
+                ?: firstPagePosition
+            val columnsChanged = anchorColumns != 0 && anchorColumns != columns
+            val row = position?.let { it.coerceIn(0, pageCount - 1) / columns + FIRST_PAGE_ROW }
+            if (columnsChanged || (row != null && row != listState.firstVisibleItemIndex)) {
+                // A previous pixel offset can skip the anchor entirely when rotation makes the rows shorter.
+                listState.scrollToItem(row ?: 0, if (columnsChanged) 0 else listState.firstVisibleItemScrollOffset)
             }
+            anchorColumns = columns
             snapshotFlow {
-                val item = gridState.firstVisibleItemIndex
-                if (item < FIRST_GRID_PAGE) "" else pages.entries[item - FIRST_GRID_PAGE]?.sourceKey
-            }.collect { sourceKey -> if (sourceKey != null) firstPageKey = sourceKey.ifEmpty { null } }
+                val firstRow = listState.firstVisibleItemIndex
+                val firstPage = if (firstRow < FIRST_PAGE_ROW) null else (firstRow - FIRST_PAGE_ROW) * columns
+                firstPage to firstPage?.let { pages.entries[it]?.sourceKey }
+            }.collect { (firstPage, sourceKey) ->
+                // A fling can cross a window before its metadata arrives; keep a page anchor across column changes.
+                firstPagePosition = firstPage
+                firstPageKey = sourceKey
+            }
         }
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(columns), state = gridState, modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(16.dp),
+        LazyColumn(
+            state = listState, modifier = Modifier.fillMaxSize().semantics {
+                collectionInfo = CollectionInfo(rowCount + FIRST_PAGE_ROW, columns)
+            },
+            contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            item(key = "book", contentType = "overview", span = { GridItemSpan(maxLineSpan) }) {
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            item(key = "book", contentType = "overview") {
+                Column(Modifier.fillMaxWidth().semantics {
+                    collectionItemInfo = CollectionItemInfo(0, 1, 0, columns)
+                }, verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     header(pages.failed) { pages.retry++ }
                 }
             }
-            items(pageCount, key = { it }) { position ->
-                // Moving the metadata window should only recompose tiles whose own row changed.
-                val page = remember(pages, position) {
-                    derivedStateOf(structuralEqualityPolicy()) { pages.entries[position] }
+            items(rowCount, key = { it * columns }) { row ->
+                val start = row * columns
+                val size = minOf(columns, pageCount - start)
+                // The list precomposes a whole row together; unrelated metadata windows leave its tiles intact.
+                val rowPages = remember(pages, start, size) {
+                    derivedStateOf(structuralEqualityPolicy()) { List(size) { pages.entries[start + it] } }
                 }.value
-                val number = position + 1
-                val current = chapter?.lastPageNumber == number
-                PageTile(
-                    page, number, current, book.indexedAt, covers,
-                    onRead = { if (page != null) reader.openPage(book.id, page.chapterId, page.sourceKey) },
-                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    for (column in 0 until columns) {
+                        if (column >= size) {
+                            Spacer(Modifier.weight(1f))
+                        } else {
+                            val page = rowPages[column]
+                            val number = start + column + 1
+                            PageTile(
+                                page, number, chapter?.lastPageNumber == number, book.indexedAt, covers,
+                                modifier = Modifier.weight(1f).semantics {
+                                    collectionItemInfo = CollectionItemInfo(row + FIRST_PAGE_ROW, 1, column, 1)
+                                }, deferGridLoads = { deferGridLoads },
+                                onRead = { if (page != null) reader.openPage(book.id, page.chapterId, page.sourceKey) },
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -257,12 +307,14 @@ private fun PageTile(
     current: Boolean,
     indexedAt: Long,
     covers: ImageLoader,
+    modifier: Modifier,
+    deferGridLoads: () -> Boolean,
     onRead: () -> Unit,
 ) {
     val shape = RoundedCornerShape(8.dp)
     val border = if (current) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape) else Modifier
     Column(
-        Modifier.fillMaxWidth().clip(shape).clickable(enabled = page != null, onClick = onRead).semantics {
+        modifier.clip(shape).clickable(enabled = page != null, onClick = onRead).semantics {
             contentDescription = "从第 $number 页阅读"
             if (current) stateDescription = "上次读到"
         },
@@ -273,7 +325,7 @@ private fun PageTile(
         if (page == null) {
             Box(frame.background(MaterialTheme.colorScheme.surfaceVariant, shape))
         } else {
-            PageThumbnail(remember(page.image) { page.image.readerPage() }, page.chapterId, indexedAt, covers, frame)
+            PageThumbnail(remember(page.image) { page.image.readerPage() }, page.chapterId, indexedAt, covers, frame, deferGridLoads)
         }
         Text(
             number.toString(), style = MaterialTheme.typography.bodyMedium,
@@ -387,7 +439,7 @@ private fun <T> rememberPreviewItems(
     count: Int,
     blockSize: Int,
     position: (T) -> Int,
-    visibleRange: () -> IntRange,
+    visibleRange: () -> IntRange?,
     load: suspend (Int, Int) -> List<T>,
 ): PreviewItems<T> {
     val items = remember { PreviewItems<T>() }
@@ -398,7 +450,7 @@ private fun <T> rememberPreviewItems(
             items.entries = emptyMap()
             return@LaunchedEffect
         }
-        snapshotFlow { previewWindow(visible(), count, blockSize) }.collectLatest { range ->
+        snapshotFlow { visible()?.let { previewWindow(it, count, blockSize) } }.filterNotNull().distinctUntilChanged().collectLatest { range ->
             val loaded = readPreview { read(range.first, range.last + 1) }
             ensureActive()
             items.failed = loaded.isFailure
