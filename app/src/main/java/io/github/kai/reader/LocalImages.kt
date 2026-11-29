@@ -17,6 +17,7 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.IOException
 import kotlin.coroutines.resumeWithException
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -86,19 +87,37 @@ class LocalImages(context: Context) {
         thumbnailLocal(backed, maxWidth, maxHeight)
     }
 
-    private suspend fun thumbnailLocal(page: ReaderPage, maxWidth: Int, maxHeight: Int): Bitmap {
+    internal suspend fun preview(
+        chapterId: String,
+        page: ReaderPage,
+        maxWidth: Int,
+        maxHeight: Int,
+        region: PagePreviewRegion?,
+    ): Bitmap = remote.withPreviewFile(chapterId, page) { backed ->
+        thumbnailLocal(backed, maxWidth, maxHeight, region)
+    }
+
+    private suspend fun thumbnailLocal(
+        page: ReaderPage,
+        maxWidth: Int,
+        maxHeight: Int,
+        preview: PagePreviewRegion? = null,
+    ): Bitmap {
         require(maxWidth > 0 && maxHeight > 0)
         return readOn(regionDispatcher, Bitmap::recycle) { signal ->
             val location = ArchiveLocation.fromPageId(page.id)
             val prepared = if (location != null && !page.isArchiveEntryFile) archives.readHeader(location, page, signal)
             else readHeader(page, signal)
-            if (prepared == null) throw IOException("无法读取封面“${page.name}”")
+            if (prepared == null) throw IOException("无法预览图片“${page.name}”")
 
-            // 长条漫封面取页面顶部；保持可读的缩略比例，同时限制原图解码的区域。
-            val previewRows = (prepared.width.toLong() * maxHeight / maxWidth)
+            // 详情图和封面采用顶部构图，阅读进度预览取目标视口里的区域。
+            val topRows = (prepared.width.toLong() * maxHeight / maxWidth)
                 .coerceIn(1L, prepared.height.toLong()).toInt()
-            val region = Rect(0, 0, prepared.width, previewRows)
-            val bitmap = decodePage(prepared, region, maxWidth, signal)
+            val rows = preview?.rows(prepared.height) ?: (0 until topRows)
+            val region = Rect(0, rows.first, prepared.width, rows.last + 1)
+            val targetWidth = ceil(maxHeight.toDouble() * prepared.width / region.height())
+                .toInt().coerceIn(1, maxWidth)
+            val bitmap = decodePage(prepared, region, targetWidth, signal)
             val scale = minOf(maxWidth.toDouble() / bitmap.width, maxHeight.toDouble() / bitmap.height, 1.0)
             if (scale == 1.0) bitmap else {
                 try {

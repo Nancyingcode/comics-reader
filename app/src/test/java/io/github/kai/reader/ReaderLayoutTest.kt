@@ -137,6 +137,33 @@ class ReaderLayoutTest {
     }
 
     @Test
+    fun seekPreviewUsesTheVisiblePartOfALongPage() {
+        val page = ReaderPage("long", "long.png", width = 1000, height = 8000)
+        val layout = ReaderLayout(listOf(page), 1000, 1200)
+        val first = layout.progressPreview(layout.atProgress(0.20)).region.rows(page.height)
+        val second = layout.progressPreview(layout.atProgress(0.80)).region.rows(page.height)
+        val end = layout.progressPreview(layout.atProgress(1.0)).region.rows(page.height)
+
+        assertTrue(first.first >= 1360 && first.last < 2560)
+        assertTrue(second.first >= 5440 && second.last < 6640)
+        assertEquals(6800 until 8000, end)
+    }
+
+    @Test
+    fun chapterEndPreviewIncludesAShortLastPageWhenTheTopAnchorIsEarlier() {
+        val first = ReaderPage("first", "1.png", width = 1000, height = 1700)
+        val last = ReaderPage("last", "2.png", width = 1000, height = 230)
+        val layout = ReaderLayout(listOf(first, last), 1000, 1000)
+        val end = layout.atProgress(1.0)
+
+        assertEquals(first.id, end.anchor.pageId)
+        val preview = layout.progressPreview(end)
+        assertEquals(last.id, preview.page.id)
+        assertEquals(2, preview.pageNumber)
+        assertEquals(0 until last.height, preview.region.rows(last.height))
+    }
+
+    @Test
     fun anchorsSurvivePageReorderingAndShortChaptersDoNotScroll() {
         val first = ReaderPage("first", "1.png", width = 1000, height = 1000)
         val second = ReaderPage("second", "2.png", width = 1000, height = 1000)

@@ -83,11 +83,12 @@ class MainActivity : ComponentActivity() {
             var bookActionsId by rememberSaveable { mutableStateOf<String?>(null) }
             var bookToOrganizeId by rememberSaveable { mutableStateOf<String?>(null) }
             val libraryState = rememberSaveableStateHolder()
+            val bookState = rememberSaveableStateHolder()
             DisposableEffect(covers) { onDispose { covers.shutdown() } }
             MaterialTheme(colorScheme = ReaderColors) {
                 Surface(Modifier.fillMaxSize()) {
                     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-                        val details = reader.selectedBook
+                        val selected = reader.selectedBook
                         val chapter = reader.activeChapter
                         val browser = reader.webDavBrowser
                         when {
@@ -96,20 +97,20 @@ class MainActivity : ComponentActivity() {
                                 val onCancel = if (reader.canCancelLoading) reader::cancelLoading else null
                                 OperationScreen(reader.operation, onCancel)
                             }
-                            chapter != null && details != null -> key(reader.sessionId) {
+                            chapter != null && selected != null -> key(reader.sessionId) {
                                 ReaderSystemBars(window)
                                 val session = reader.sessionId
                                 var showChapters by rememberSaveable { mutableStateOf(false) }
-                                val index = details.chapters.indexOfFirst { it.id == chapter.id }
-                                val next = if (index >= 0) details.chapters.getOrNull(index + 1) else null
                                 ReaderScreen(
                                     chapter = chapter,
                                     images = reader.images,
+                                    thumbnails = covers,
+                                    indexedAt = selected.indexedAt,
                                     initialAnchor = reader.currentAnchor,
                                     onAnchor = { reader.reportAnchor(session, it) },
                                     onSaveAnchor = reader::flushAnchor,
                                     onChapterList = { showChapters = true },
-                                    onNextChapter = next?.let { { reader.openChapter(it.id, fromStart = true) } },
+                                    onNextChapter = reader.nextChapterId?.let { { reader.openChapter(it, fromStart = true) } },
                                     onReloadChapter = { reader.reopenChapter(chapter.id) },
                                     onClose = reader::closeReader,
                                     appearance = appearance,
@@ -118,10 +119,14 @@ class MainActivity : ComponentActivity() {
                                     superResolution = superResolution,
                                 )
                                 if (showChapters) {
-                                    ChapterSheet(details.chapters, chapter.id, { showChapters = false }) {
-                                        showChapters = false
-                                        if (it != chapter.id) reader.openChapter(it)
-                                    }
+                                    ChapterSheet(
+                                        selected, chapter.id, reader.chapterPosition, reader,
+                                        onDismiss = { showChapters = false },
+                                        onSelect = {
+                                            showChapters = false
+                                            if (it.id != chapter.id) reader.openChapter(it.id)
+                                        },
+                                    )
                                 }
                             }
                             browser != null -> {
@@ -129,20 +134,16 @@ class MainActivity : ComponentActivity() {
                                 WebDavScreen(browser, reader::webDavBack, reader::closeWebDav,
                                     reader::browseWebDav, reader::importWebDav, reader::retryOperation)
                             }
-                            details != null -> {
-                                BackHandler(onBack = reader::backToLibrary)
+                            selected != null -> bookState.SaveableStateProvider(selected.id) {
+                                val backToLibrary = {
+                                    bookState.removeState(selected.id)
+                                    reader.backToLibrary()
+                                }
+                                BackHandler(onBack = backToLibrary)
                                 BookScreen(
-                                    details, covers, reader::backToLibrary,
-                                    onResume = { reader.resumeBook(details.book.id) },
-                                    onChapter = reader::openChapter,
-                                    onRefresh = { reader.refreshBook(details.book.id) },
-                                    onOffline = { item ->
-                                        if (item.isOffline) reader.removeOffline(item.id) else reader.saveOffline(item.id)
-                                    },
-                                    onFavorite = { reader.setFavorite(details.book) },
-                                    onOrganize = { bookToOrganizeId = details.book.id },
-                                    editing = reader.editingLibrary,
-                                    onDelete = { bookToDeleteId = details.book.id },
+                                    selected, covers, reader, backToLibrary,
+                                    onOrganize = { bookToOrganizeId = selected.id },
+                                    onDelete = { bookToDeleteId = selected.id },
                                 )
                             }
                             else -> libraryState.SaveableStateProvider("library") {
@@ -159,7 +160,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         fun findBook(id: String): BookSummary? =
-                            reader.books.firstOrNull { it.id == id } ?: details?.book?.takeIf { it.id == id }
+                            reader.books.firstOrNull { it.id == id } ?: selected?.takeIf { it.id == id }
 
                         bookActionsId?.let(::findBook)?.let { book ->
                             BookActionsDialog(

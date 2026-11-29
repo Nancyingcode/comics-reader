@@ -12,8 +12,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -80,6 +82,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil3.ImageLoader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -98,6 +101,8 @@ private val ControlsTravel = 8.dp
 internal fun ReaderScreen(
     chapter: LocalChapter,
     images: LocalImages,
+    thumbnails: ImageLoader,
+    indexedAt: Long,
     initialAnchor: ReadingAnchor?,
     onAnchor: (ReadingAnchor) -> Unit,
     onSaveAnchor: () -> Unit,
@@ -123,6 +128,7 @@ internal fun ReaderScreen(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     var controlsVisible by rememberSaveable(chapter.id) { mutableStateOf(false) }
+    var progressDragging by remember(chapter.id) { mutableStateOf(false) }
     val controlsReveal = remember(chapter.id) { Animatable(if (controlsVisible) 1f else 0f) }
     var retainControlsSpace by remember(chapter.id) { mutableStateOf(controlsVisible) }
     val showControlsSpace = controlsVisible || retainControlsSpace
@@ -217,23 +223,25 @@ internal fun ReaderScreen(
                 val appliedSizes = position.viewport?.takeIf { current ->
                     val sameViewportSize = current.layout.widthPx == width && current.layout.viewportHeightPx == height
                     val hasNewSizes = current.measuredPages != resolvedPages
-                    sameViewportSize && hasNewSizes && current.isMoving
+                    sameViewportSize && hasNewSizes && (current.isMoving || progressDragging)
                 }?.measuredPages ?: resolvedPages
                 val viewport = remember(chapter.pages, appliedSizes, width, height) {
-                    val previous = Snapshot.withoutReadObservation { position.viewport?.location() }
+                    val previous = Snapshot.withoutReadObservation {
+                        position.viewport?.let { current -> current.location().copy(anchor = current.readingAnchor()) }
+                    }
                     val pages = if (missingSizes == 0) chapter.pages else chapter.pages.map { page ->
                         if (page.hasDimensions) page else appliedSizes[page.id] ?: page.copy(width = width, height = height)
                     }
                     val layout = ReaderLayout(pages, width, height)
-                    val start = layout.restoreViewport(previous, initialAnchor)
-                    ReaderViewport(layout, start, appliedSizes)
+                    val start = layout.restoreViewport(previous, position.initialAnchor)
+                    ReaderViewport(layout, start, previous?.anchor ?: position.initialAnchor, appliedSizes)
                 }
                 SideEffect { position.viewport = viewport }
                 val currentViewport by rememberUpdatedState(viewport)
                 LaunchedEffect(viewport) {
                     snapshotFlow { viewport.location() }.collect { location ->
                         val isCurrentViewport = position.viewport === viewport
-                        if (isCurrentViewport && location == viewport.location()) reportAnchor(location.anchor)
+                        if (isCurrentViewport && location == viewport.location()) reportAnchor(viewport.readingAnchor(location))
                     }
                 }
 
@@ -315,7 +323,21 @@ internal fun ReaderScreen(
             ChapterProgressPanel(
                 layout = panelViewport.layout,
                 current = panelViewport.location(),
+                chapterId = chapter.id,
+                indexedAt = indexedAt,
+                thumbnails = thumbnails,
+                decodedPage = { previews[it] },
+                colorFilter = filter,
                 onSeek = { progress -> panelViewport.seek(panelViewport.layout.atProgress(progress), scrollScope) },
+                onDragging = { dragging ->
+                    progressDragging = dragging
+                    if (dragging) {
+                        hideControlsOnScroll.cancelPendingHide()
+                        if (panelViewport.listState.isScrollInProgress) {
+                            scrollScope.launch { panelViewport.listState.stopScroll(MutatePriority.PreventUserInput) }
+                        }
+                    }
+                },
                 onAppearance = { editingAppearance = true },
                 onSaveProgress = {
                     persistAnchor()
@@ -378,10 +400,10 @@ private fun rememberSuperResolutionPermission(viewport: ReaderViewport): State<B
     }
 }
 
-private class ReadingPosition(private val initialAnchor: ReadingAnchor) {
+private class ReadingPosition(val initialAnchor: ReadingAnchor) {
     var viewport by mutableStateOf<ReaderViewport?>(null)
 
-    fun anchor(): ReadingAnchor = viewport?.location()?.anchor ?: initialAnchor
+    fun anchor(): ReadingAnchor = viewport?.readingAnchor() ?: initialAnchor
 }
 
 private val ReaderPage.hasDimensions: Boolean get() = width > 0 && height > 0
@@ -390,6 +412,7 @@ private val ReaderPage.hasDimensions: Boolean get() = width > 0 && height > 0
 private class ReaderViewport(
     val layout: ReaderLayout,
     private val initialLocation: ReaderLocation,
+    private val restoredAnchor: ReadingAnchor,
     val measuredPages: Map<String, ReaderPage>,
 ) {
     val listState = LazyListState(
@@ -399,6 +422,7 @@ private class ReaderViewport(
     )
     private var pendingSeek by mutableStateOf<Seek?>(null)
     private var seekRevision by mutableIntStateOf(0)
+    private var movedFromStart = false
     val isMoving: Boolean get() = pendingSeek != null || listState.isScrollInProgress
     val isAtChapterEnd: Boolean get() =
         listState.layoutInfo.visibleItemsInfo.isNotEmpty() && !listState.canScrollForward
@@ -407,6 +431,12 @@ private class ReaderViewport(
         pendingSeek?.let { return it.target }
         if (listState.layoutInfo.visibleItemsInfo.isEmpty()) return initialLocation
         return layout.atStrip(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
+    }
+
+    fun readingAnchor(location: ReaderLocation = location()): ReadingAnchor {
+        // A short final page can be fully visible even when the top of the viewport is on the previous page.
+        if (seekRevision != 0 || location != initialLocation) movedFromStart = true
+        return if (movedFromStart) location.anchor else restoredAnchor
     }
 
     fun previewPages(): List<ReaderPage> {
