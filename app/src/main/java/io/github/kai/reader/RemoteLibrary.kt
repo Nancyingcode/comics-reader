@@ -192,7 +192,6 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
     suspend fun <T> withPreviewFile(
         chapterId: String,
         page: ReaderPage,
-        beforeNetwork: (suspend () -> Unit)?,
         read: suspend (ReaderPage) -> T,
     ): T {
         if (page.remoteFile != null) return read(page)
@@ -206,21 +205,10 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
             cached?.use { return read(page.copy(remoteFile = it.file)) }
             val revision = page.rangeRevision()
                 ?: throw IOException("请先下载压缩包再预览。")
-            return withExtractedArchivePage(page, revision, {}, read, beforeNetwork)
+            return withExtractedArchivePage(page, revision, {}, read)
         }
         val saved = readOn(Dispatchers.IO, { it?.close() }) { content.offlineImage(chapterId, page) }
         saved?.use { return read(it.page) }
-        if (beforeNetwork != null) {
-            // A slider may defer a download while moving, but a cached original can be decoded immediately.
-            val expected = RemoteVersion.decode(page.remoteVersion)?.takeIf(RemoteVersion::canMatch)
-            if (expected != null) {
-                val cached = readOn(Dispatchers.IO, { it?.close() }) {
-                    content.cached(RemoteFileKind.IMAGE, checkNotNull(image), expected)
-                }
-                cached?.use { return read(page.copy(remoteFile = it.file)) }
-            }
-            beforeNetwork()
-        }
         return withImageFile(page, read)
     }
 
@@ -245,16 +233,10 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         version: RemoteVersion,
         onProgress: (RemoteDownloadProgress) -> Unit,
         read: suspend (ReaderPage) -> T,
-        beforeNetwork: (suspend () -> Unit)? = null,
     ): T {
         val entry = checkNotNull(ArchiveLocation.fromPageId(page.id))
         val location = checkNotNull(RemoteLocation.fromId(entry.sourceUri))
         val key = "${page.id}\n${version.encode()}"
-        if (beforeNetwork != null) {
-            val cached = readOn(Dispatchers.IO, { it?.close() }) { content.cachedArchivePage(key) }
-            cached?.use { return read(page.copy(remoteFile = it.file, isArchiveEntryFile = true)) }
-            beforeNetwork()
-        }
         val lease = archivePageLocks.forId(key).withLock {
             val cached = readOn(Dispatchers.IO, { it?.close() }) { content.cachedArchivePage(key) }
             cached ?: extractArchivePage(key, location, entry, page.archiveVersion, version, onProgress)

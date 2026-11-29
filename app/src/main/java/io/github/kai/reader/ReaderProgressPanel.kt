@@ -1,6 +1,9 @@
 package io.github.kai.reader
 
 import androidx.annotation.DrawableRes
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.Interaction
@@ -197,6 +200,10 @@ private fun ProgressPreviewPopup(
     val readyBitmap = alreadyDecoded ?: remember(target, chapterId, indexedAt, thumbnails) {
         if (target.region == null) thumbnails.cachedPageThumbnail(target.page, chapterId, indexedAt) else null
     }
+    // Start only the current target while the popup window is being attached and measured.
+    val painter = if (readyBitmap == null) with(density) {
+        rememberSeekPreviewPainter(target, chapterId, indexedAt, thumbnails, 116.dp.roundToPx(), 146.dp.roundToPx())
+    } else null
     Popup(
         popupPositionProvider = position,
         properties = PopupProperties(focusable = false, dismissOnBackPress = false, dismissOnClickOutside = false),
@@ -211,8 +218,12 @@ private fun ProgressPreviewPopup(
             Column(Modifier.padding(5.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 val frame = Modifier.fillMaxWidth().height(146.dp)
                 if (readyBitmap == null) {
-                    PageThumbnail(target.page, chapterId, indexedAt, thumbnails, frame, target.region, colorFilter,
-                        seekPreview = true)
+                    Image(
+                        painter = checkNotNull(painter),
+                        contentDescription = null,
+                        modifier = frame.clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
+                        colorFilter = colorFilter,
+                    )
                 } else {
                     Canvas(frame) {
                         val rows = target.region?.rows(readyBitmap.height) ?: (0 until readyBitmap.height)
