@@ -35,6 +35,7 @@ data class BookSummary(
     val isRemote: Boolean = false,
     val unindexedChapterCount: Int = 0,
     val isFavorite: Boolean = false,
+    val lastChapterId: String? = null,
 )
 
 data class ChapterSummary(
@@ -45,11 +46,11 @@ data class ChapterSummary(
     val lastPageFraction: Double?,
     val isRemote: Boolean = false,
     val isOffline: Boolean = false,
+    val position: Int = 0,
+    val sourceVersion: String? = null,
 ) {
     val isIndexed: Boolean get() = !isRemote || pageCount > 0
 }
-
-data class BookDetails(val book: BookSummary, val chapters: List<ChapterSummary>)
 
 internal data class LibraryImage(
     val id: String,
@@ -179,6 +180,7 @@ internal data class LibraryProgress(
 
 internal data class BookSummaryRow(
     @Embedded val book: LibraryBook,
+    val lastChapterId: String?,
     val lastChapterName: String?,
     val lastPageNumber: Int?,
     val lastPageFraction: Double?,
@@ -189,7 +191,7 @@ internal data class BookSummaryRow(
         return BookSummary(
             book.id, book.name, book.sourceUri, book.isArchive, book.cover.readerPage(), book.chapterCount,
             book.pageCount, book.indexedAt, lastChapterName, lastPageNumber, lastPageFraction, book.lastReadAt,
-            isRemote, if (isRemote) unindexedChapterCount else 0, book.isFavorite,
+            isRemote, if (isRemote) unindexedChapterCount else 0, book.isFavorite, lastChapterId,
         )
     }
 }
@@ -197,12 +199,14 @@ internal data class BookSummaryRow(
 internal data class ChapterSummaryRow(
     val id: String,
     val name: String,
+    val position: Int,
     val pageCount: Int,
+    val sourceVersion: String?,
     val lastPageNumber: Int?,
     val lastPageFraction: Double?,
 ) {
     fun summary(isRemote: Boolean, isOffline: Boolean) =
-        ChapterSummary(id, name, pageCount, lastPageNumber, lastPageFraction, isRemote, isOffline)
+        ChapterSummary(id, name, pageCount, lastPageNumber, lastPageFraction, isRemote, isOffline, position, sourceVersion)
 }
 
 private const val PAGE_PROGRESS_COLUMNS = """
@@ -218,12 +222,18 @@ private const val PROGRESS_JOINS = """
 """
 
 private const val BOOK_SUMMARIES = """
-    SELECT b.*, c.name AS lastChapterName, $PAGE_PROGRESS_COLUMNS,
+    SELECT b.*, c.id AS lastChapterId, c.name AS lastChapterName, $PAGE_PROGRESS_COLUMNS,
         (SELECT COUNT(*) FROM chapters pending WHERE pending.bookId = b.id AND pending.pageCount = 0)
             AS unindexedChapterCount
     FROM books b
     LEFT JOIN chapters c ON c.bookId = b.id AND c.sourceKey = b.lastChapterKey
     $PROGRESS_JOINS
+"""
+
+private const val CHAPTER_SUMMARIES = """
+    SELECT c.id, c.name, c.position, c.pageCount, c.sourceVersion, $PAGE_PROGRESS_COLUMNS
+    FROM chapters c $PROGRESS_JOINS
+    WHERE c.bookId = :bookId
 """
 
 @Dao
@@ -265,12 +275,11 @@ internal interface LibraryDao {
     @Query("SELECT * FROM books WHERE sourceKey = :sourceKey AND isArchive = :isArchive")
     suspend fun bookForSource(sourceKey: String, isArchive: Boolean): LibraryBook?
 
-    @Query("""
-        SELECT c.id, c.name, c.pageCount, $PAGE_PROGRESS_COLUMNS
-        FROM chapters c $PROGRESS_JOINS
-        WHERE c.bookId = :bookId ORDER BY c.position
-    """)
-    suspend fun chapterSummaries(bookId: String): List<ChapterSummaryRow>
+    @Query("$CHAPTER_SUMMARIES AND c.id = :chapterId")
+    suspend fun chapterSummary(bookId: String, chapterId: String): ChapterSummaryRow?
+
+    @Query("$CHAPTER_SUMMARIES AND c.position >= :start AND c.position < :end ORDER BY c.position")
+    suspend fun chapterWindow(bookId: String, start: Int, end: Int): List<ChapterSummaryRow>
 
     @Query("SELECT * FROM chapters WHERE bookId = :bookId ORDER BY position")
     suspend fun chapters(bookId: String): List<LibraryChapter>
@@ -284,6 +293,9 @@ internal interface LibraryDao {
     @Query("SELECT * FROM chapters WHERE bookId = :bookId AND id = :chapterId")
     suspend fun chapter(bookId: String, chapterId: String): LibraryChapter?
 
+    @Query("SELECT id FROM chapters WHERE bookId = :bookId AND position = :position LIMIT 1")
+    suspend fun chapterIdAt(bookId: String, position: Int): String?
+
     @Query("""
         SELECT c.* FROM chapters c
         LEFT JOIN reading_progress r ON r.bookId = c.bookId AND r.chapterKey = c.sourceKey
@@ -295,6 +307,15 @@ internal interface LibraryDao {
 
     @Query("SELECT * FROM pages WHERE bookId = :bookId AND chapterId = :chapterId ORDER BY position")
     suspend fun pages(bookId: String, chapterId: String): List<LibraryPage>
+
+    @Query("""
+        SELECT * FROM pages WHERE bookId = :bookId AND chapterId = :chapterId
+        AND position >= :start AND position < :end ORDER BY position
+    """)
+    suspend fun pageWindow(bookId: String, chapterId: String, start: Int, end: Int): List<LibraryPage>
+
+    @Query("SELECT position FROM pages WHERE bookId = :bookId AND chapterId = :chapterId AND sourceKey = :pageKey")
+    suspend fun pagePosition(bookId: String, chapterId: String, pageKey: String): Int?
 
     @Query("SELECT EXISTS(SELECT 1 FROM pages WHERE bookId = :bookId AND id = :pageId)")
     suspend fun hasPage(bookId: String, pageId: String): Boolean

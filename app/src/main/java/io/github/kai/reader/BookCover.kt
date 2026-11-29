@@ -6,10 +6,19 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -20,14 +29,34 @@ import coil3.decode.DataSource
 import coil3.fetch.Fetcher
 import coil3.fetch.ImageFetchResult
 import coil3.request.ImageRequest
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
-private data class CoverRequest(val page: ReaderPage, val width: Int, val height: Int)
+private data class ThumbnailRequest(
+    val page: ReaderPage,
+    val width: Int,
+    val height: Int,
+    val chapterId: String?,
+    val region: PagePreviewRegion?,
+)
 
 internal fun coverImageLoader(context: Context, images: LocalImages): ImageLoader {
-    val factory = Fetcher.Factory<CoverRequest> { request, _, _ ->
+    val gridSlots = Semaphore(2)
+    val seekSlot = Semaphore(1)
+    val factory = Fetcher.Factory<ThumbnailRequest> { request, _, _ ->
         Fetcher {
-            val cover = images.thumbnail(request.page, request.width, request.height)
-            ImageFetchResult(cover.asImage(), isSampled = true, dataSource = DataSource.DISK)
+            val (page, width, height, chapterId, region) = request
+            val bitmap = when {
+                chapterId == null -> images.thumbnail(page, width, height)
+                region == null -> gridSlots.withPermit { images.preview(chapterId, page, width, height, null) }
+                else -> {
+                    // Cache hits are immediate. Delay a new read so fast sweeps can skip intermediate pages.
+                    delay(55)
+                    seekSlot.withPermit { images.preview(chapterId, page, width, height, region) }
+                }
+            }
+            ImageFetchResult(bitmap.asImage(), isSampled = true, dataSource = DataSource.DISK)
         }
     }
     return ImageLoader.Builder(context.applicationContext).components { add(factory) }.build()
@@ -40,25 +69,68 @@ internal fun BookCover(
     modifier: Modifier,
     contentScale: ContentScale = ContentScale.Fit,
 ) {
+    Thumbnail(book.cover, book.indexedAt, loader, modifier, "${book.name}封面", contentScale = contentScale)
+}
+
+@Composable
+internal fun PageThumbnail(
+    page: ReaderPage,
+    chapterId: String,
+    indexedAt: Long,
+    loader: ImageLoader,
+    modifier: Modifier,
+    region: PagePreviewRegion? = null,
+    colorFilter: ColorFilter? = null,
+    canRetry: Boolean = false,
+) {
+    Thumbnail(page, indexedAt, loader, modifier, null, chapterId, region, colorFilter, canRetry)
+}
+
+@Composable
+private fun Thumbnail(
+    page: ReaderPage,
+    indexedAt: Long,
+    loader: ImageLoader,
+    modifier: Modifier,
+    description: String?,
+    chapterId: String? = null,
+    region: PagePreviewRegion? = null,
+    colorFilter: ColorFilter? = null,
+    canRetry: Boolean = false,
+    contentScale: ContentScale = ContentScale.Fit,
+) {
     BoxWithConstraints(
         modifier.clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant)
     ) {
         val width = constraints.maxWidth.coerceAtLeast(1)
         val height = constraints.maxHeight.coerceAtLeast(1)
         val context = LocalContext.current
-        val request = remember(context, book.cover, book.indexedAt, width, height) {
+        val data = remember(page, width, height, chapterId, region) { ThumbnailRequest(page, width, height, chapterId, region) }
+        val cacheKey = remember(data, indexedAt) {
+            "${page.id}/${page.remoteVersion}/${page.archiveVersion}/$indexedAt/${width}x$height/$region"
+        }
+        var attempt by remember(cacheKey) { mutableIntStateOf(0) }
+        val request = remember(context, data, cacheKey, attempt) {
             ImageRequest.Builder(context)
-                .data(CoverRequest(book.cover, width, height))
+                .data(data)
                 .size(width, height)
-                .memoryCacheKey("${book.cover.id}/${book.cover.remoteVersion}/${book.indexedAt}/${width}x$height")
+                .memoryCacheKey(cacheKey)
                 .build()
         }
-        AsyncImage(
-            model = request,
-            imageLoader = loader,
-            contentDescription = "${book.name}封面",
-            contentScale = contentScale,
-            modifier = Modifier.fillMaxSize(),
-        )
+        key(cacheKey, attempt) {
+            var failed by remember { mutableStateOf(false) }
+            AsyncImage(
+                model = request,
+                imageLoader = loader,
+                contentDescription = description,
+                contentScale = contentScale,
+                colorFilter = colorFilter,
+                modifier = Modifier.fillMaxSize(),
+                onError = { failed = true },
+            )
+            if (failed && canRetry) {
+                TextButton(onClick = { attempt++ }, modifier = Modifier.align(Alignment.Center)) { Text("重试") }
+            }
+        }
     }
 }

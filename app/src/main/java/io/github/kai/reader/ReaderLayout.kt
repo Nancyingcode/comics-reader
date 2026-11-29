@@ -42,6 +42,16 @@ internal data class ReaderLocation(
     val progress: Double,
 )
 
+internal data class PagePreviewRegion(val top: Double, val bottom: Double) {
+    fun rows(height: Int): IntRange {
+        val start = (top * height).toInt().coerceIn(0, height - 1)
+        val end = ceil(bottom * height).toInt().coerceIn(start + 1, height)
+        return start until end
+    }
+}
+
+internal data class ReaderProgressPreview(val page: ReaderPage, val pageNumber: Int, val region: PagePreviewRegion)
+
 internal class ReaderLayout(
     pages: List<ReaderPage>,
     val widthPx: Int,
@@ -113,6 +123,27 @@ internal class ReaderLayout(
 
     fun atProgress(progress: Double): ReaderLocation =
         atPixels((progress.unitFraction() * scrollablePx).roundToLong())
+
+    fun progressPreview(location: ReaderLocation): ReaderProgressPreview {
+        val atChapterEnd = location.progress == 1.0
+        val index = if (atChapterEnd) spans.lastIndex else location.pageNumber - 1
+        val span = spans[index]
+        // At the end the last page can share the viewport with an earlier top anchor.
+        val region = if (span.heightPx <= viewportHeightPx) {
+            PagePreviewRegion(0.0, 1.0)
+        } else {
+            val top = if (atChapterEnd) scrollablePx - span.startPx else {
+                (location.anchor.fraction * span.heightPx).roundToLong()
+            }
+            val bottom = (top + viewportHeightPx).coerceAtMost(span.heightPx)
+            val step = (viewportHeightPx / 4L).coerceAtLeast(1L)
+            // Reuse a crop during small slider moves while keeping every displayed row inside the target viewport.
+            val cropTop = if (atChapterEnd) top else ((top + step - 1) / step * step).coerceAtMost(bottom - 1)
+            val cropBottom = if (atChapterEnd) bottom else (bottom / step * step).coerceAtLeast(cropTop + 1)
+            PagePreviewRegion(cropTop.toDouble() / span.heightPx, cropBottom.toDouble() / span.heightPx)
+        }
+        return ReaderProgressPreview(span.page, span.pageNumber, region)
+    }
 
     fun restoreViewport(previous: ReaderLocation?, initial: ReadingAnchor?): ReaderLocation {
         // 工具栏收放或补齐页面尺寸会改变可滚动范围，原先停在章尾时仍须显示最后一行。

@@ -79,13 +79,14 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         chapter: LocalChapter,
         onProgress: (RemoteDownloadProgress) -> Unit = {},
         forceOnline: Boolean = false,
+        prepareArchivePages: Boolean = true,
     ): RemoteOpenedChapter {
         val saved = readOn(Dispatchers.IO, { it?.close() }) { content.offlineChapter(chapter.id) }
         if (!forceOnline && saved != null && chapter.sourceVersion == saved.chapter.sourceVersion) {
             return RemoteOpenedChapter(saved.chapter, true, saved)
         }
         try {
-            val opened = openOnline(chapter, onProgress, allowCachedArchive = !forceOnline)
+            val opened = openOnline(chapter, onProgress, allowCachedArchive = !forceOnline, prepareArchivePages)
             saved?.close()
             return opened
         } catch (failure: Throwable) {
@@ -114,6 +115,8 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         }
 
     suspend fun hasOffline(chapterId: String): Boolean = readOn(Dispatchers.IO) { content.hasOffline(chapterId) }
+
+    suspend fun hasOfflineSnapshot(chapterId: String): Boolean = readOn(Dispatchers.IO) { content.hasOfflineSnapshot(chapterId) }
 
     suspend fun deleteOffline(chapterId: String) = offlineLocks.forId(chapterId).withLock {
         readOn(Dispatchers.IO) { content.deleteOffline(chapterId) }
@@ -178,6 +181,35 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         if (revision != null) return withExtractedArchivePage(page, revision, {}, read)
         throw IOException("压缩包尚未下载，封面暂不可用。")
     }
+
+    suspend fun canPreviewChapter(chapterId: String, sourceVersion: String?): Boolean {
+        val location = ArchiveLocation.fromChapterId(chapterId)?.let { RemoteLocation.fromId(it.sourceUri) } ?: return true
+        val expected = RemoteVersion.decode(sourceVersion)
+        if (expected?.supportsRangeRead() == true) return true
+        return readOn(Dispatchers.IO) { cachedPreviewArchive(chapterId, location, expected)?.use { true } ?: false }
+    }
+
+    suspend fun <T> withPreviewFile(chapterId: String, page: ReaderPage, read: suspend (ReaderPage) -> T): T {
+        if (page.remoteFile != null) return read(page)
+        val archive = ArchiveLocation.fromPageId(page.id)?.let { RemoteLocation.fromId(it.sourceUri) }
+        val image = RemoteLocation.fromId(page.id)
+        if (archive == null && image == null) return read(page)
+
+        if (archive != null) {
+            val expected = RemoteVersion.decode(page.remoteVersion)
+            val cached = readOn(Dispatchers.IO, { it?.close() }) { cachedPreviewArchive(chapterId, archive, expected) }
+            cached?.use { return read(page.copy(remoteFile = it.file)) }
+            val revision = page.rangeRevision()
+                ?: throw IOException("请先下载压缩包再预览。")
+            return withExtractedArchivePage(page, revision, {}, read)
+        }
+        val saved = readOn(Dispatchers.IO, { it?.close() }) { content.offlineImage(chapterId, page) }
+        saved?.use { return read(it.page) }
+        return withImageFile(page, read)
+    }
+
+    private fun cachedPreviewArchive(chapterId: String, location: RemoteLocation, expected: RemoteVersion?): RemoteFileLease? =
+        content.cached(RemoteFileKind.ARCHIVE, location, expected) ?: content.offlineArchive(chapterId, expected)
 
     private suspend fun <T> withArchiveImageFile(
         page: ReaderPage,
@@ -289,6 +321,7 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         chapter: LocalChapter,
         onProgress: (RemoteDownloadProgress) -> Unit,
         allowCachedArchive: Boolean,
+        prepareArchivePages: Boolean,
     ): RemoteOpenedChapter {
         val archived = ArchiveLocation.fromChapterId(chapter.id)
         if (archived == null) return RemoteOpenedChapter(openScatter(chapter), false)
@@ -296,11 +329,11 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         val ranged = try {
             rangeCatalog(location, chapter.name, split = archived.path.isNotEmpty())
         } catch (failure: RemoteUnavailable) {
-            val opened = openArchiveCopy(chapter, archived, location, onProgress, allowCachedArchive, failure)
+            val opened = openArchiveCopy(chapter, archived, location, onProgress, allowCachedArchive, failure, prepareArchivePages)
             return RemoteOpenedChapter(opened.chapter, false, opened.file)
         }
         if (ranged != null) return RemoteOpenedChapter(ranged.chapterFor(chapter).reuseRangeDimensions(chapter), false)
-        val opened = openArchiveCopy(chapter, archived, location, onProgress, allowCachedArchive)
+        val opened = openArchiveCopy(chapter, archived, location, onProgress, allowCachedArchive, preparePages = prepareArchivePages)
         return RemoteOpenedChapter(opened.chapter, false, opened.file)
     }
 
@@ -327,6 +360,7 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         onProgress: (RemoteDownloadProgress) -> Unit,
         allowCachedArchive: Boolean,
         unavailable: RemoteUnavailable? = null,
+        preparePages: Boolean = true,
     ): OpenArchive {
         var expected: RemoteVersion? = null
         val file = try {
@@ -343,7 +377,8 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         try {
             val catalog = archiveCatalog(file, location, chapter.name, split = archived.path.isNotEmpty())
             val current = catalog.chapterFor(chapter)
-            val versioned = current.withArchive(file, location, expected, attachFile = true)
+            val versioned = current.withArchive(file, location, expected, attachFile = preparePages)
+            if (!preparePages) return OpenArchive(versioned, file)
             val pages = readOn(Dispatchers.IO) { signal -> archives.prepareFile(file.file, versioned.pages, signal) }
             if (pages.isEmpty()) throw IOException("此章节没有可读的 JPG、PNG 或 WebP 图片。")
             return OpenArchive(versioned.copy(pages = pages), file)
@@ -486,9 +521,10 @@ private fun RemoteDavEntry.readerPage(): ReaderPage = ReaderPage(location.id, na
 
 private fun Array<Mutex>.forId(id: String): Mutex = this[Math.floorMod(id.hashCode(), size)]
 
-private fun ReaderPage.rangeRevision(): RemoteVersion? = RemoteVersion.decode(remoteVersion)?.takeIf { version ->
-    version.rangeUrlKey != null && version.etag.asStrongEntityTag() != null && (version.length ?: 0) > 0
-}
+private fun ReaderPage.rangeRevision(): RemoteVersion? = RemoteVersion.decode(remoteVersion)?.takeIf(RemoteVersion::supportsRangeRead)
+
+private fun RemoteVersion.supportsRangeRead(): Boolean =
+    rangeUrlKey != null && etag.asStrongEntityTag() != null && (length ?: 0) > 0
 
 private fun ArchiveCatalog.chapterFor(chapter: LocalChapter): LocalChapter = chapters.firstOrNull { it.id == chapter.id }
     ?: throw RemoteMissing("远程压缩包内的章节已移动，请刷新这部漫画。")

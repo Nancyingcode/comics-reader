@@ -21,10 +21,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal class OpenedChapter(
-    val details: BookDetails,
+    val book: BookSummary,
     val chapter: LocalChapter,
+    val chapterPosition: Int,
+    val nextChapterId: String?,
     val anchor: ReadingAnchor,
-    val fromStart: Boolean,
+    val start: ChapterStart,
     pages: List<LibraryPage>,
     private val remote: RemoteOpenedChapter?,
 ) {
@@ -34,6 +36,14 @@ internal class OpenedChapter(
 
     fun close() = remote?.close()
 }
+
+internal sealed interface ChapterStart {
+    data object Resume : ChapterStart
+    data object Beginning : ChapterStart
+    data class AtPage(val sourceKey: String) : ChapterStart
+}
+
+internal data class ChapterPreview(val chapter: ChapterSummary, val needsArchiveDownload: Boolean)
 
 internal class LibraryRepository private constructor(context: Context) {
     val images = LocalImages(context)
@@ -162,19 +172,36 @@ internal class LibraryRepository private constructor(context: Context) {
     private fun wasLegacyBookRemoved(sourceKey: String): Boolean =
         legacyPreferences.getBoolean(legacyRemovalKey(sourceKey), false)
 
-    suspend fun bookDetails(bookId: String): BookDetails? {
-        val index = database.withTransaction { readDetailsIndex(bookId) }
-        return index?.details()
+    suspend fun bookSummary(bookId: String): BookSummary? = dao.bookSummary(bookId)?.summary()
+
+    suspend fun chapterWindow(book: BookSummary, start: Int, end: Int): List<ChapterSummary> =
+        dao.chapterWindow(book.id, start, end).map { it.summary(book.isRemote) }
+
+    suspend fun chapterPreview(book: BookSummary, chapterId: String?): ChapterPreview? {
+        val selected = chapterId?.let { dao.chapterSummary(book.id, it) }
+        val row = selected ?: dao.chapterWindow(book.id, 0, 1).firstOrNull() ?: return null
+        val chapter = row.summary(book.isRemote)
+        val needsArchive = chapter.isRemote && chapter.isIndexed && !remote.canPreviewChapter(chapter.id, chapter.sourceVersion)
+        return ChapterPreview(chapter, needsArchive)
     }
 
-    private suspend fun chapterIndex(bookId: String, chapterId: String?): ChapterIndex = writes.withLock {
+    private suspend fun ChapterSummaryRow.summary(isRemote: Boolean): ChapterSummary =
+        summary(isRemote, isOffline = isRemote && remote.hasOfflineSnapshot(id))
+
+    suspend fun pageWindow(bookId: String, chapterId: String, start: Int, end: Int): List<LibraryPage> =
+        dao.pageWindow(bookId, chapterId, start, end)
+
+    suspend fun pagePosition(bookId: String, chapterId: String, pageKey: String): Int? =
+        dao.pagePosition(bookId, chapterId, pageKey)
+
+    private suspend fun chapterIndex(bookId: String, chapterId: String?, startAtFirst: Boolean = false): ChapterIndex = writes.withLock {
         database.withTransaction {
             val book = dao.book(bookId) ?: throw IOException("这部漫画已不在书架中。")
             val isRemote = RemoteLocation.fromId(book.sourceUri) != null
-            val chapter = if (chapterId == null) {
-                dao.chapterToResume(bookId, book.lastChapterKey, canOpenUnindexed = isRemote)
-            } else {
-                dao.chapter(bookId, chapterId)
+            val chapter = when {
+                chapterId != null -> dao.chapter(bookId, chapterId)
+                startAtFirst -> dao.chapterIdAt(bookId, 0)?.let { dao.chapter(bookId, it) }
+                else -> dao.chapterToResume(bookId, book.lastChapterKey, canOpenUnindexed = isRemote)
             } ?: throw IOException("找不到可阅读的章节，请重新导入漫画。")
             val progress = dao.chapterProgress(bookId, chapter.sourceKey)
             ChapterIndex(book, chapter, dao.pages(bookId, chapter.id), progress, isRemote)
@@ -184,25 +211,24 @@ internal class LibraryRepository private constructor(context: Context) {
     suspend fun openChapter(
         bookId: String,
         chapterId: String?,
-        fromStart: Boolean,
+        start: ChapterStart,
         forceOnline: Boolean = false,
         onProgress: (RemoteDownloadProgress) -> Unit = {},
     ): OpenedChapter {
-        val indexed = chapterIndex(bookId, chapterId)
+        val indexed = chapterIndex(bookId, chapterId, startAtFirst = start == ChapterStart.Beginning)
         val source = indexed.readerChapter()
         val remoteChapter = if (indexed.isRemote) remote.openChapter(source, onProgress, forceOnline) else null
         try {
             val chapter = remoteChapter?.chapter ?: images.prepare(source)
             val pages = indexedPages(indexed.chapter, chapter.pages)
-            val progress = if (fromStart) null else indexed.progress
-            val anchor = pages.takeIf { it.isNotEmpty() }?.let { resolveAnchor(it, progress) }
-            val prepared = if (indexed.isRemote && anchor != null) {
+            val anchor = resolveOpeningAnchor(pages, indexed.progress, start)
+            val prepared = if (indexed.isRemote) {
                 resolveOpeningPage(chapter, anchor, onProgress)
             } else {
                 chapter
             }
             val preparedPages = if (prepared === chapter) pages else indexedPages(indexed.chapter, prepared.pages)
-            val details = writes.withLock {
+            val (book, nextChapterId) = writes.withLock {
                 database.withTransaction {
                     val currentBook = dao.book(bookId)
                     val currentChapter = dao.chapter(bookId, source.id)
@@ -214,16 +240,44 @@ internal class LibraryRepository private constructor(context: Context) {
                     if (canUsePreparedIndex && currentChapter.canUpdateFrom(indexed.chapter, prepared)) {
                         updatePreparedPages(currentBook, currentChapter, preparedPages, prepared.sourceVersion)
                     }
-                    checkNotNull(readDetailsIndex(bookId))
+                    checkNotNull(bookSummary(bookId)) to dao.chapterIdAt(bookId, currentChapter.position + 1)
                 }
             }
-            if (anchor == null) throw IOException("本章没有可读的 JPG、PNG 或 WebP 图片。")
             return OpenedChapter(
-                details.details(), prepared, anchor, fromStart, preparedPages, remoteChapter,
+                book, prepared, indexed.chapter.position, nextChapterId, anchor, start, preparedPages, remoteChapter,
             ).also { currentCoroutineContext().ensureActive() }
         } catch (failure: Throwable) {
             remoteChapter?.close()
             throw failure
+        }
+    }
+
+    suspend fun prepareChapterPreview(bookId: String, chapterId: String, onProgress: (RemoteDownloadProgress) -> Unit) {
+        val (book, chapter) = database.withTransaction {
+            val book = dao.book(bookId) ?: throw IOException("这部漫画已不在书架中。")
+            val chapter = dao.chapter(bookId, chapterId) ?: throw IOException("找不到这个章节，请重新打开详情。")
+            book to chapter
+        }
+        if (RemoteLocation.fromId(book.sourceUri) == null) return
+        val source = LocalChapter(chapter.id, chapter.name, emptyList(), chapter.sourceVersion)
+        remote.openChapter(source, onProgress, prepareArchivePages = false).use { opened ->
+            val prepared = opened.chapter
+            writes.withLock {
+                database.withTransaction {
+                    val currentBook = dao.book(bookId)
+                    val currentChapter = dao.chapter(bookId, chapterId)
+                    if (currentBook?.indexedAt != book.indexedAt || currentChapter == null) {
+                        throw IOException("漫画索引已更新，请重新打开详情。")
+                    }
+                    val canUseIndex = !opened.isOffline || canUpdateFromOffline(currentChapter.sourceVersion, prepared.sourceVersion)
+                    val hasSameIndex = currentChapter.sourceVersion == prepared.sourceVersion &&
+                        currentChapter.pageCount == prepared.pages.size
+                    // 仅补齐整包缓存时，保留阅读器已探测过的精确尺寸。
+                    if (canUseIndex && !hasSameIndex && currentChapter.canUpdateFrom(chapter, prepared)) {
+                        updatePreparedPages(currentBook, currentChapter, indexedPages(currentChapter, prepared.pages), prepared.sourceVersion)
+                    }
+                }
+            }
         }
     }
 
@@ -274,7 +328,7 @@ internal class LibraryRepository private constructor(context: Context) {
             val chapter = dao.chapter(book.id, opened.chapter.id) ?: return@enqueueWrite
             val readAt = maxOf(System.currentTimeMillis(), (dao.latestReadAt() ?: 0) + 1)
             val saved = dao.chapterProgress(book.id, chapter.sourceKey)
-            if (saved != null && !opened.fromStart) {
+            if (saved != null && opened.start == ChapterStart.Resume) {
                 dao.putProgress(saved.copy(updatedAt = readAt))
             } else {
                 writeProgress(opened, chapter, opened.anchor, readAt)
@@ -307,7 +361,7 @@ internal class LibraryRepository private constructor(context: Context) {
     }
 
     private suspend fun bookFor(opened: OpenedChapter): LibraryBook? {
-        val book = opened.details.book
+        val book = opened.book
         return dao.book(book.id)?.takeIf { it.indexedAt == book.indexedAt }
     }
 
@@ -435,18 +489,6 @@ internal class LibraryRepository private constructor(context: Context) {
         if (progress.pagePosition != page.position) dao.putProgress(progress.copy(pagePosition = page.position))
     }
 
-    private suspend fun readDetailsIndex(bookId: String): BookDetailsIndex? {
-        val summary = dao.bookSummary(bookId)?.summary() ?: return null
-        return BookDetailsIndex(summary, dao.chapterSummaries(bookId))
-    }
-
-    private suspend fun BookDetailsIndex.details(): BookDetails {
-        val summaries = chapters.map { row ->
-            row.summary(book.isRemote, isOffline = book.isRemote && remote.hasOffline(row.id))
-        }
-        return BookDetails(book, summaries)
-    }
-
     companion object {
         @Volatile private var instance: LibraryRepository? = null
 
@@ -455,8 +497,6 @@ internal class LibraryRepository private constructor(context: Context) {
         }
     }
 }
-
-private data class BookDetailsIndex(val book: BookSummary, val chapters: List<ChapterSummaryRow>)
 
 private data class IndexedChapter(val chapter: LibraryChapter, val pages: List<LibraryPage>)
 
@@ -504,4 +544,18 @@ internal fun resolveAnchor(pages: List<LibraryPage>, progress: LibraryProgress?)
     }
     val fallback = (progress?.pagePosition ?: 0).coerceIn(0, pages.lastIndex)
     return ReadingAnchor(pages[fallback].image.id, 0.0)
+}
+
+internal fun resolveOpeningAnchor(
+    pages: List<LibraryPage>,
+    progress: LibraryProgress?,
+    start: ChapterStart,
+): ReadingAnchor {
+    if (start is ChapterStart.AtPage) {
+        val target = pages.firstOrNull { it.sourceKey == start.sourceKey }
+            ?: throw IOException("这页已移动或无法读取，请刷新漫画后重试。")
+        return ReadingAnchor(target.image.id, 0.0)
+    }
+    if (pages.isEmpty()) throw IOException("本章没有可读的 JPG、PNG 或 WebP 图片。")
+    return resolveAnchor(pages, progress.takeIf { start == ChapterStart.Resume })
 }

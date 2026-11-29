@@ -63,6 +63,26 @@ class RemoteCacheContractTest {
     }
 
     @Test
+    fun `a detail preview leases only the matching page of the requested snapshot`() {
+        val store = RemoteContentStore(ordinary, offline)
+        val (part, chapter) = stageImageChapter(store, "edition-a", "saved image")
+        store.publishOffline(part, chapter, archive = null)
+        val page = chapter.pages.single()
+
+        assertTrue(store.hasOfflineSnapshot(chapter.id))
+        assertNull(store.offlineImage("different-chapter", page))
+        assertNull(store.offlineImage(chapter.id, page.copy(remoteVersion = RemoteVersion(etag = "\"other\"").encode())))
+        val preview = checkNotNull(store.offlineImage(chapter.id, page))
+        val file = checkNotNull(preview.page.remoteFile)
+        preview.use {
+            store.deleteOffline(chapter.id)
+            assertFalse(store.hasOfflineSnapshot(chapter.id))
+            assertEquals("saved image", file.readText())
+        }
+        assertFalse(file.exists())
+    }
+
+    @Test
     fun `an incomplete replacement keeps the previous offline chapter published`() {
         val store = RemoteContentStore(ordinary, offline)
         val (complete, original) = stageImageChapter(store, "edition-a", "original image")

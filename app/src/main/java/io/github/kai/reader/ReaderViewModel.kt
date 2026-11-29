@@ -45,6 +45,8 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private var migratingHistory by mutableStateOf(true)
 
     val activeChapter: LocalChapter? get() = session?.opened?.chapter
+    internal val chapterPosition: Int get() = session?.opened?.chapterPosition ?: 0
+    internal val nextChapterId: String? get() = session?.opened?.nextChapterId
     val sessionId: Long get() = session?.id ?: 0L
     val libraryLoading: Boolean get() = waitingForBooks || migratingHistory
     val loading: Boolean get() = operation != null
@@ -58,7 +60,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         private set
     internal var editingLibrary by mutableStateOf(false)
         private set
-    var selectedBook by mutableStateOf<BookDetails?>(null)
+    var selectedBook by mutableStateOf<BookSummary?>(null)
         private set
     internal var operation by mutableStateOf<LibraryOperation?>(null)
         private set
@@ -74,8 +76,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                     books = summaries
                     waitingForBooks = false
                     val selection = selectedBook ?: return@collect
-                    val refreshed = library.bookDetails(selection.book.id)
-                    if (selectedBook === selection) selectedBook = refreshed
+                    selectedBook = summaries.firstOrNull { it.id == selection.id } ?: selection
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -188,19 +189,19 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 library.importWebDav(entry, progress)
             }
-            selectedBook = requireBookDetails(bookId)
+            selectedBook = requireBook(bookId)
         }
     }
 
     internal fun importHttpsArchive(url: String) {
         navigate("正在导入远程压缩包…", retriable = true) { progress ->
             val bookId = library.importHttpsArchive(url, progress)
-            selectedBook = requireBookDetails(bookId)
+            selectedBook = requireBook(bookId)
         }
     }
 
     fun selectBook(bookId: String) {
-        navigate { selectedBook = requireBookDetails(bookId) }
+        navigate { selectedBook = requireBook(bookId) }
     }
 
     internal fun setFavorite(book: BookSummary) = editLibrary {
@@ -244,7 +245,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     internal fun deleteBook(bookId: String) {
         navigate("正在删除图书…", retriable = true, canCancel = false) {
             library.deleteBook(bookId)
-            if (selectedBook?.book?.id == bookId) selectedBook = null
+            if (selectedBook?.id == bookId) selectedBook = null
         }
     }
 
@@ -256,7 +257,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     internal fun saveOffline(chapterId: String) {
-        val bookId = selectedBook?.book?.id ?: return
+        val bookId = selectedBook?.id ?: return
         navigate("正在保存离线章节…", retriable = true) { progress ->
             library.saveOffline(bookId, chapterId, progress)
             reloadSelectedBook(bookId)
@@ -264,7 +265,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     internal fun removeOffline(chapterId: String) {
-        val bookId = selectedBook?.book?.id ?: return
+        val bookId = selectedBook?.id ?: return
         navigate("正在删除离线章节…", retriable = true) {
             library.removeOffline(bookId, chapterId)
             reloadSelectedBook(bookId)
@@ -277,41 +278,69 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private suspend fun requireBookDetails(bookId: String): BookDetails =
-        library.bookDetails(bookId) ?: throw IOException("这部漫画已不在书架中。")
+    internal suspend fun previewChapter(book: BookSummary, chapterId: String?) =
+        library.chapterPreview(book, chapterId)
+
+    internal suspend fun previewChapters(book: BookSummary, start: Int, end: Int) =
+        library.chapterWindow(book, start, end)
+
+    internal suspend fun previewPages(bookId: String, chapterId: String, start: Int, end: Int) =
+        library.pageWindow(bookId, chapterId, start, end)
+
+    internal suspend fun previewPagePosition(bookId: String, chapterId: String, pageKey: String) =
+        library.pagePosition(bookId, chapterId, pageKey)
+
+    internal fun loadChapterPreview(bookId: String, chapterId: String) {
+        navigate("正在加载本章预览…", retriable = true) { progress ->
+            library.prepareChapterPreview(bookId, chapterId, progress)
+            reloadSelectedBook(bookId)
+        }
+    }
+
+    private suspend fun requireBook(bookId: String): BookSummary =
+        library.bookSummary(bookId) ?: throw IOException("这部漫画已不在书架中。")
 
     private suspend fun reloadSelectedBook(bookId: String) {
-        if (selectedBook?.book?.id != bookId) return
-        val details = requireBookDetails(bookId)
-        if (selectedBook?.book?.id == bookId) selectedBook = details
+        if (selectedBook?.id != bookId) return
+        val book = requireBook(bookId)
+        if (selectedBook?.id == bookId) selectedBook = book
     }
 
     fun openChapter(chapterId: String, fromStart: Boolean = false) {
-        val bookId = selectedBook?.book?.id ?: return
-        openReading(bookId, chapterId, fromStart)
+        val bookId = selectedBook?.id ?: return
+        openReading(bookId, chapterId, if (fromStart) ChapterStart.Beginning else ChapterStart.Resume)
+    }
+
+    internal fun openPage(bookId: String, chapterId: String, pageKey: String) {
+        if (selectedBook?.id != bookId) return
+        openReading(bookId, chapterId, ChapterStart.AtPage(pageKey))
     }
 
     fun resumeBook(bookId: String) {
-        openReading(bookId, chapterId = null, fromStart = false)
+        openReading(bookId, chapterId = null, ChapterStart.Resume)
+    }
+
+    internal fun startBook(bookId: String) {
+        openReading(bookId, chapterId = null, ChapterStart.Beginning)
     }
 
     internal fun reopenChapter(chapterId: String) {
-        val bookId = selectedBook?.book?.id ?: return
-        openReading(bookId, chapterId, fromStart = false, forceOnline = true)
+        val bookId = selectedBook?.id ?: return
+        openReading(bookId, chapterId, ChapterStart.Resume, forceOnline = true)
     }
 
-    private fun openReading(bookId: String, chapterId: String?, fromStart: Boolean, forceOnline: Boolean = false) {
-        val book = selectedBook?.book?.takeIf { it.id == bookId } ?: books.firstOrNull { it.id == bookId }
+    private fun openReading(bookId: String, chapterId: String?, start: ChapterStart, forceOnline: Boolean = false) {
+        val book = selectedBook?.takeIf { it.id == bookId } ?: books.firstOrNull { it.id == bookId }
         val isRemote = book?.isRemote == true
         navigate(label = "正在打开章节…", retriable = isRemote) { progress ->
-            val opened = library.openChapter(bookId, chapterId, fromStart, forceOnline, progress)
+            val opened = library.openChapter(bookId, chapterId, start, forceOnline, progress)
             try {
                 currentCoroutineContext().ensureActive()
             } catch (cancelled: CancellationException) {
                 opened.close()
                 throw cancelled
             }
-            selectedBook = opened.details
+            selectedBook = opened.book
             currentAnchor = opened.anchor
             session = ReaderSession(++nextSessionId, opened)
             library.recordOpened(opened)
