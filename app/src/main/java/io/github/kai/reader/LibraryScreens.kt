@@ -49,7 +49,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CollectionInfo
 import androidx.compose.ui.semantics.CollectionItemInfo
 import androidx.compose.ui.semantics.collectionInfo
@@ -57,7 +60,12 @@ import androidx.compose.ui.semantics.collectionItemInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import coil3.ImageLoader
 import kotlin.math.roundToInt
@@ -65,8 +73,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.filterNotNull
 
 private fun BookSummary.pageCaption(): String = if (unindexedChapterCount == 0) {
     "$chapterCount 章 · $pageCount 页"
@@ -221,6 +227,14 @@ private fun BookPreviewGrid(
     BoxWithConstraints(Modifier.widthIn(max = 900.dp).fillMaxSize()) {
         val columns = ((maxWidth - 22.dp) / 142.dp).toInt().coerceAtLeast(3)
         val rowCount = if (pageCount == 0) 0 else (pageCount - 1) / columns + 1
+        val textMeasurer = rememberTextMeasurer()
+        val labelStyle = MaterialTheme.typography.bodyMedium
+        val digits = remember(textMeasurer, labelStyle) {
+            List(10) { textMeasurer.measure(it.toString(), labelStyle, maxLines = 1) }
+        }
+        val labelSpace = with(LocalDensity.current) { digits.first().size.height.toDp() } + 5.dp
+        val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+        val currentColor = MaterialTheme.colorScheme.primary
         val pages = key(book.indexedAt, chapter?.sourceVersion) {
             rememberPreviewItems(
                 pageCount, blockSize = columns * 4, position = LibraryPage::position,
@@ -278,7 +292,11 @@ private fun BookPreviewGrid(
                 val rowPages = remember(pages, start, size) {
                     derivedStateOf(structuralEqualityPolicy()) { List(size) { pages.entries[start + it] } }
                 }.value
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                val numbers = remember(start, size) { List(size) { (start + it + 1).toString() } }
+                val labels = Modifier.drawPageNumbers(
+                    numbers, digits, columns, chapter?.lastPageNumber?.minus(start + 1), labelColor, currentColor,
+                )
+                Row(Modifier.fillMaxWidth().then(labels), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     for (column in 0 until columns) {
                         if (column >= size) {
                             Spacer(Modifier.weight(1f))
@@ -289,13 +307,39 @@ private fun BookPreviewGrid(
                                 page, number, chapter?.lastPageNumber == number, book.indexedAt, covers,
                                 modifier = Modifier.weight(1f).semantics {
                                     collectionItemInfo = CollectionItemInfo(row + FIRST_PAGE_ROW, 1, column, 1)
-                                }, deferGridLoads = { deferGridLoads },
+                                }, labelSpace = labelSpace, deferGridLoads = { deferGridLoads },
                                 onRead = { if (page != null) reader.openPage(book.id, page.chapterId, page.sourceKey) },
                             )
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+// All page labels use the same ten digits. Shaping them once keeps text layout out of scrolling rows.
+private fun Modifier.drawPageNumbers(
+    numbers: List<String>, digits: List<TextLayoutResult>, columns: Int, currentColumn: Int?,
+    labelColor: Color, currentColor: Color,
+) = drawBehind {
+    val gap = 10.dp.roundToPx()
+    val step = (size.width + gap) / columns
+    val top = size.height - digits.first().size.height
+    numbers.forEachIndexed { column, number ->
+        var width = 0f
+        for (char in number) {
+            val digit = digits[char - '0']
+            width += digit.getLineRight(0) - digit.getLineLeft(0)
+        }
+        val center = step * (column + 0.5f) - gap / 2f
+        val physicalCenter = if (layoutDirection == LayoutDirection.Ltr) center else size.width - center
+        var left = (physicalCenter - width / 2f).roundToInt().toFloat()
+        val color = if (column == currentColumn) currentColor else labelColor
+        for (char in number) {
+            val digit = digits[char - '0']
+            drawText(digit, color, Offset(left - digit.getLineLeft(0), top))
+            left += digit.getLineRight(0) - digit.getLineLeft(0)
         }
     }
 }
@@ -308,29 +352,20 @@ private fun PageTile(
     indexedAt: Long,
     covers: ImageLoader,
     modifier: Modifier,
+    labelSpace: Dp,
     deferGridLoads: () -> Boolean,
     onRead: () -> Unit,
 ) {
     val shape = RoundedCornerShape(8.dp)
     val border = if (current) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape) else Modifier
-    Column(
-        modifier.clip(shape).clickable(enabled = page != null, onClick = onRead).semantics {
-            contentDescription = "从第 $number 页阅读"
-            if (current) stateDescription = "上次读到"
-        },
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        val frame = Modifier.fillMaxWidth().aspectRatio(0.6f).then(border)
-        if (page == null) {
-            Box(frame.background(MaterialTheme.colorScheme.surfaceVariant, shape))
-        } else {
-            PageThumbnail(remember(page.image) { page.image.readerPage() }, page.chapterId, indexedAt, covers, frame, deferGridLoads)
-        }
-        Text(
-            number.toString(), style = MaterialTheme.typography.bodyMedium,
-            color = if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+    val frame = modifier.clickable(enabled = page != null, onClick = onRead).semantics {
+        contentDescription = "从第 $number 页阅读"
+        if (current) stateDescription = "上次读到"
+    }.padding(bottom = labelSpace).aspectRatio(0.6f).then(border)
+    if (page == null) {
+        Box(frame.background(MaterialTheme.colorScheme.surfaceVariant, shape))
+    } else {
+        PageThumbnail(remember(page.image) { page.image.readerPage() }, page.chapterId, indexedAt, covers, frame, deferGridLoads)
     }
 }
 
@@ -450,11 +485,21 @@ private fun <T> rememberPreviewItems(
             items.entries = emptyMap()
             return@LaunchedEffect
         }
-        snapshotFlow { visible()?.let { previewWindow(it, count, blockSize) } }.filterNotNull().distinctUntilChanged().collectLatest { range ->
+        var loadedRange: IntRange? = null
+        snapshotFlow { visible()?.let { previewWindow(it, count, blockSize) } }.collectLatest { range ->
+            // During a fast fling, keep the published window but cancel a query for rows already passed.
+            if (range == null) return@collectLatest
+            if (range == loadedRange) {
+                items.failed = false
+                return@collectLatest
+            }
             val loaded = readPreview { read(range.first, range.last + 1) }
             ensureActive()
             items.failed = loaded.isFailure
-            loaded.getOrNull()?.let { items.entries = it.associateBy(position) }
+            loaded.getOrNull()?.let {
+                items.entries = it.associateBy(position)
+                loadedRange = range
+            }
         }
     }
     return items
