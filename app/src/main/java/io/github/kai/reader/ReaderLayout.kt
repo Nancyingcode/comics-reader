@@ -127,6 +127,22 @@ internal class ReaderLayout(
     fun atProgress(progress: Double): ReaderLocation =
         atPixels((progress.unitFraction() * scrollablePx).roundToLong())
 
+    fun stepReading(from: ReaderLocation, direction: Int, turnPage: Boolean): ReaderLocation {
+        require(direction == -1 || direction == 1)
+        val page = spans[from.pageNumber - 1]
+        val top = page.startPx + page.displayEdge(from.stripIndex - page.firstStrip) + from.offsetPx
+        if (!turnPage) return atPixels(top + direction * (viewportHeightPx / 6).coerceAtLeast(1))
+
+        // 普通页对齐页首，长图最多翻一屏，避免跳过尚未显示的画格。
+        val target = if (direction > 0) {
+            minOf(page.startPx + page.heightPx, top + viewportHeightPx)
+        } else {
+            val previousStart = if (top > page.startPx) page.startPx else spans.getOrNull(from.pageNumber - 2)?.startPx ?: 0L
+            maxOf(previousStart, top - viewportHeightPx)
+        }
+        return atPixels(target)
+    }
+
     fun progressPreview(location: ReaderLocation): ReaderProgressPreview {
         val atChapterEnd = location.progress == 1.0
         val index = if (atChapterEnd) spans.lastIndex else location.pageNumber - 1

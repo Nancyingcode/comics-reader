@@ -3,6 +3,7 @@ package io.github.kai.reader
 import android.graphics.Bitmap
 import android.os.SystemClock
 import android.util.LruCache
+import android.view.Window
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
@@ -16,6 +17,7 @@ import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.stopScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -69,6 +71,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
@@ -100,6 +103,8 @@ private val ControlsTravel = 8.dp
 @Composable
 internal fun ReaderScreen(
     chapter: LocalChapter,
+    window: Window,
+    readerInFront: Boolean,
     images: LocalImages,
     thumbnails: ImageLoader,
     indexedAt: Long,
@@ -237,6 +242,14 @@ internal fun ReaderScreen(
                     ReaderViewport(layout, start, previous?.anchor ?: position.initialAnchor, appliedSizes)
                 }
                 SideEffect { position.viewport = viewport }
+                // 弹窗和工具栏需要方向键导航；只有正文独占输入时才接管摇杆。
+                val controllerEnabled = readerInFront && !controlsVisible && !editingAppearance &&
+                    lifecycleState == Lifecycle.State.RESUMED && LocalWindowInfo.current.isWindowFocused
+                if (controllerEnabled) {
+                    ReaderControllerBinding(window, viewport.listState, height) { direction, turnPage ->
+                        viewport.step(direction, turnPage, scrollScope)
+                    }
+                }
                 val currentViewport by rememberUpdatedState(viewport)
                 LaunchedEffect(viewport) {
                     snapshotFlow { viewport.location() }.collect { location ->
@@ -320,6 +333,18 @@ internal fun ReaderScreen(
             }
         }
         if (showControlsSpace && panelViewport != null) {
+            // 部分头显的二维窗口只转发射线点击，这些按钮也能完成翻页和小步滚动。
+            Row(
+                Modifier.fillMaxWidth().readerControlsMotion(controlsReveal.asState(), ControlsTravel, controlsVisible),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                val backward = controlsVisible && panelViewport.listState.canScrollBackward
+                val forward = controlsVisible && panelViewport.listState.canScrollForward
+                TextButton({ panelViewport.step(-1, true, scrollScope) }, enabled = backward) { Text("上一页") }
+                TextButton({ panelViewport.step(-1, false, scrollScope) }, enabled = backward) { Text("上移") }
+                TextButton({ panelViewport.step(1, false, scrollScope) }, enabled = forward) { Text("下移") }
+                TextButton({ panelViewport.step(1, true, scrollScope) }, enabled = forward) { Text("下一页") }
+            }
             ChapterProgressPanel(
                 layout = panelViewport.layout,
                 current = panelViewport.location(),
@@ -489,6 +514,12 @@ private class ReaderViewport(
                 if (pendingSeek === seek) pendingSeek = null
             }
         }
+    }
+
+    fun step(direction: Int, turnPage: Boolean, scope: CoroutineScope) {
+        val current = location()
+        val target = layout.stepReading(current, direction, turnPage)
+        if (target != current) seek(target, scope)
     }
 
     private class Seek(val target: ReaderLocation)
