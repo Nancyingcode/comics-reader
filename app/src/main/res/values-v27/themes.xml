@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.KaiReader" parent="Base.Theme.KaiReader">
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

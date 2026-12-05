@@ -1,10 +1,10 @@
 <resources>
-    <style name="Theme.KaiReader" parent="android:style/Theme.Material.Light.NoActionBar">
+    <style name="Base.Theme.KaiReader" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:windowBackground">#FFFFFF</item>
         <item name="android:colorAccent">#285B8A</item>
         <item name="android:windowLightStatusBar">true</item>
-        <item name="android:windowLightNavigationBar">true</item>
-        <item name="android:forceDarkAllowed">false</item>
     </style>
+
+    <style name="Theme.KaiReader" parent="Base.Theme.KaiReader" />
 </resources>
