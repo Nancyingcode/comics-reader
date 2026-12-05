@@ -103,6 +103,8 @@ class MainActivity : ComponentActivity() {
                                 var showChapters by rememberSaveable { mutableStateOf(false) }
                                 ReaderScreen(
                                     chapter = chapter,
+                                    window = window,
+                                    readerInFront = !showChapters && reader.error == null,
                                     images = reader.images,
                                     thumbnails = covers,
                                     indexedAt = selected.indexedAt,

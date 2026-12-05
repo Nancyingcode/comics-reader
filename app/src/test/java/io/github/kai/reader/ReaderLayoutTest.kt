@@ -9,6 +9,37 @@ import org.junit.Test
 
 class ReaderLayoutTest {
     @Test
+    fun controllerTurnsAtPageBoundariesWithoutSkippingLongImages() {
+        val pages = listOf(600, 2800, 300).mapIndexed { index, height ->
+            ReaderPage("page-$index", "$index.png", 1000, height)
+        }
+        val layout = ReaderLayout(pages, 1000, 1000)
+        val start = layout.atProgress(0.0)
+        val second = layout.stepReading(start, 1, true)
+        assertEquals(ReadingAnchor("page-1", 0.0), second.anchor)
+        val middle = layout.stepReading(second, 1, true)
+        assertEquals(layout.atAnchor(ReadingAnchor("page-1", 1000.0 / 2800)), middle)
+        val nearEnd = layout.stepReading(middle, 1, true)
+        val end = layout.stepReading(nearEnd, 1, true)
+        assertEquals(layout.atProgress(1.0), end)
+        assertEquals(end, layout.stepReading(end, 1, true))
+        assertEquals(second, layout.stepReading(middle, -1, true))
+        assertEquals(start, layout.stepReading(second, -1, true))
+        assertEquals(start, layout.stepReading(start, -1, true))
+    }
+
+    @Test
+    fun controllerSmallStepsUseTheViewportAndClampToTheChapter() {
+        val layout = ReaderLayout(listOf(ReaderPage("long", "long.png", 900, 1600)), 900, 600)
+        val start = layout.atProgress(0.0)
+        val next = layout.stepReading(start, 1, false)
+        assertEquals(layout.atAnchor(ReadingAnchor("long", 100.0 / 1600)), next)
+        assertEquals(start, layout.stepReading(next, -1, false))
+        val end = layout.atProgress(1.0)
+        assertEquals(end, layout.stepReading(end, 1, false))
+    }
+
+    @Test
     fun measuringRemotePagesPreservesAnInteriorAnchorAndAnExplicitChapterEnd() {
         val estimated = (1..42).map { ReaderPage("page-$it", "$it.png", 960, 1600) }
         val original = ReaderLayout(estimated, 960, 1600)
