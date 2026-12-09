@@ -2,6 +2,7 @@ package io.github.kai.reader
 
 import android.net.Uri
 import android.provider.DocumentsContract
+import androidx.core.net.toUri
 
 internal class LegacyReading(history: Map<String, *>) {
     val lastTree = (history["lastTree"] as? String)?.takeIf(String::isNotBlank)
@@ -40,7 +41,7 @@ internal class LegacyReading(history: Map<String, *>) {
 internal const val LEGACY_LAST_READ_AT = 1L
 
 private fun treeForLegacyChapter(document: String): String? {
-    val uri = Uri.parse(document)
+    val uri = document.toUri()
     val authority = uri.authority ?: return null
     val segments = uri.pathSegments
     val isSelectedRootDocument = segments.size == 4 && segments[0] == "tree" && segments[2] == "document"
@@ -50,7 +51,7 @@ private fun treeForLegacyChapter(document: String): String? {
 }
 
 internal fun documentKey(source: String): String {
-    val uri = Uri.parse(source)
+    val uri = source.toUri()
     val authority = uri.authority ?: return source
     if (uri.scheme != "content") return source
     val segments = uri.pathSegments

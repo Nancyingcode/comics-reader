@@ -13,6 +13,8 @@ import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import androidx.core.graphics.scale
+import androidx.core.net.toUri
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.IOException
@@ -156,7 +158,7 @@ class LocalImages(context: Context) {
         try {
             val width = (bitmap.width * scale).roundToInt().coerceAtLeast(1)
             val height = (bitmap.height * scale).roundToInt().coerceAtLeast(1)
-            return Bitmap.createScaledBitmap(bitmap, width, height, true).also { resized ->
+            return bitmap.scale(width, height, filter = true).also { resized ->
                 if (resized !== bitmap) bitmap.recycle()
             }
         } catch (failure: Throwable) {
@@ -247,7 +249,7 @@ class LocalImages(context: Context) {
 
     private fun prepareChapter(chapter: LocalChapter, signal: CancellationSignal): LocalChapter {
         val archive = ArchiveLocation.fromChapterId(chapter.id)
-        val pages = if (archive != null) archives.prepare(Uri.parse(archive.sourceUri), chapter.pages, signal)
+        val pages = if (archive != null) archives.prepare(archive.sourceUri.toUri(), chapter.pages, signal)
         else chapter.pages.mapNotNull { page -> readHeader(page, signal) }
         return chapter.copy(pages = pages)
     }
@@ -255,7 +257,7 @@ class LocalImages(context: Context) {
     private fun readHeader(page: ReaderPage, signal: CancellationSignal): ReaderPage? {
         signal.throwIfCanceled()
         page.remoteFile?.let { return readImageFileHeader(it, page, signal) }
-        val bounds = openAsset(Uri.parse(page.id), signal).use { asset ->
+        val bounds = openAsset(page.id.toUri(), signal).use { asset ->
             asset.createInputStream().buffered().use(::readImageBounds)
         }
         signal.throwIfCanceled()
@@ -287,7 +289,7 @@ class LocalImages(context: Context) {
         }
 
         // 可寻址完整文件可由原生解码器直接访问，避免将编码后的图片复制到托管堆。
-        return openAsset(Uri.parse(page.id), signal).use { asset ->
+        return openAsset(page.id.toUri(), signal).use { asset ->
             if (asset.isWholeFile()) {
                 decodeRegion(asset.parcelFileDescriptor, page, region, options, signal)
             } else {
