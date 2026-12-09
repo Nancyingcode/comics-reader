@@ -1,7 +1,9 @@
 package io.github.kai.reader
 
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.Window
 import androidx.activity.ComponentActivity
@@ -69,6 +71,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val isPicoHeadset = Build.MANUFACTURER.startsWith("pico", ignoreCase = true) ||
+            Build.BRAND.equals("pico", ignoreCase = true)
+        if (isPicoHeadset) {
+            // PICO 的二维应用默认使用横窗，竖窗能为整页漫画提供更大的显示面积。
+            //noinspection SourceLockedOrientationActivity
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.BLACK),
             navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.BLACK),
@@ -104,6 +113,7 @@ class MainActivity : ComponentActivity() {
                                 ReaderScreen(
                                     chapter = chapter,
                                     window = window,
+                                    fitFullPage = isPicoHeadset,
                                     readerInFront = !showChapters && reader.error == null,
                                     images = reader.images,
                                     thumbnails = covers,

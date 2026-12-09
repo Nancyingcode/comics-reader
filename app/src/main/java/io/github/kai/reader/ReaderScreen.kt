@@ -77,6 +77,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -104,6 +105,7 @@ private val ControlsTravel = 8.dp
 internal fun ReaderScreen(
     chapter: LocalChapter,
     window: Window,
+    fitFullPage: Boolean,
     readerInFront: Boolean,
     images: LocalImages,
     thumbnails: ImageLoader,
@@ -230,16 +232,17 @@ internal fun ReaderScreen(
                     val hasNewSizes = current.measuredPages != resolvedPages
                     sameViewportSize && hasNewSizes && (current.isMoving || progressDragging)
                 }?.measuredPages ?: resolvedPages
-                val viewport = remember(chapter.pages, appliedSizes, width, height) {
+                val viewport = remember(chapter.pages, appliedSizes, width, height, fitFullPage) {
                     val previous = Snapshot.withoutReadObservation {
                         position.viewport?.let { current -> current.location().copy(anchor = current.readingAnchor()) }
                     }
                     val pages = if (missingSizes == 0) chapter.pages else chapter.pages.map { page ->
                         if (page.hasDimensions) page else appliedSizes[page.id] ?: page.copy(width = width, height = height)
                     }
-                    val layout = ReaderLayout(pages, width, height)
+                    val layout = ReaderLayout(pages, width, height, fitFullPage)
                     val start = layout.restoreViewport(previous, position.initialAnchor)
-                    ReaderViewport(layout, start, previous?.anchor ?: position.initialAnchor, appliedSizes)
+                    val restoredAnchor = if (fitFullPage) start.anchor else previous?.anchor ?: position.initialAnchor
+                    ReaderViewport(layout, start, restoredAnchor, appliedSizes)
                 }
                 SideEffect { position.viewport = viewport }
                 // 弹窗和工具栏需要方向键导航；只有正文独占输入时才接管摇杆。
@@ -312,7 +315,7 @@ internal fun ReaderScreen(
                         val source = chapter.pages[strip.pageNumber - 1]
                         val reload = { persistAnchor(); onReloadChapter() }
                         if (!source.hasDimensions && source.id !in appliedSizes) {
-                            Box(Modifier.fillMaxWidth().stripHeight(strip.heightPx), contentAlignment = Alignment.Center) {
+                            Box(Modifier.fillMaxWidth().stripFrame(strip, fitImage = false), contentAlignment = Alignment.Center) {
                                 val failure = failures[source.id]
                                 if (failure == null) CircularProgressIndicator() else {
                                     PageRetry(failure, onRetry = { failures.remove(source.id) }, onReload = reload)
@@ -320,10 +323,11 @@ internal fun ReaderScreen(
                             }
                         } else {
                             val visibleRows by remember(viewport, index) {
-                                derivedStateOf { viewport.enhancementRows(index) }
+                                derivedStateOf { viewport.enhancementRows(index, strip) }
                             }
+                            val displayWidth = strip.fittedPage?.widthPx ?: width
                             MangaStrip(
-                                strip, width, images, previews[strip.page.id], recentStrips, filter,
+                                strip, displayWidth, images, previews[strip.page.id], recentStrips, filter,
                                 enhancement, if (canEnhance) visibleRows else null,
                                 allowInference = allowInference?.value == true, onReload = reload,
                             )
@@ -482,12 +486,13 @@ private class ReaderViewport(
         return (listOf(first) + (first + 1..minOf(last + 1, count - 1)) + listOf(first - 1)).filter { it in 0 until count }
     }
 
-    fun enhancementRows(index: Int): IntRange? {
+    fun enhancementRows(index: Int, strip: ReaderStrip): IntRange? {
         if (isMoving) return null
         val layoutInfo = listState.layoutInfo
         val item = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index } ?: return null
-        val top = (layoutInfo.viewportStartOffset - item.offset).coerceAtLeast(0)
-        val bottom = (layoutInfo.viewportEndOffset - item.offset).coerceAtMost(item.size)
+        val imageTop = item.offset
+        val top = (layoutInfo.viewportStartOffset - imageTop).coerceAtLeast(0)
+        val bottom = (layoutInfo.viewportEndOffset - imageTop).coerceAtMost(strip.heightPx)
         return (top until bottom).takeUnless(IntRange::isEmpty)
     }
 
@@ -626,7 +631,7 @@ private fun MangaStrip(
     }
 
     Box(
-        modifier = Modifier.fillMaxWidth().stripHeight(strip.heightPx),
+        modifier = Modifier.fillMaxWidth().stripFrame(strip, fitImage = image !is StripImage.Failed),
         contentAlignment = Alignment.Center,
     ) {
         val pageDescription = if (strip.sourceTop == 0) "第 ${strip.pageNumber} 页" else null
@@ -697,8 +702,11 @@ private fun MangaStripPreview(strip: ReaderStrip, preview: ImageBitmap, descript
     }
 }
 
-private fun Modifier.stripHeight(heightPx: Int) = layout { measurable, constraints ->
-    // Preserve the integer strip boundaries used by the progress and anchor calculations.
-    val placeable = measurable.measure(constraints.copy(minHeight = heightPx, maxHeight = heightPx))
-    layout(placeable.width, placeable.height) { placeable.placeRelative(0, 0) }
+private fun Modifier.stripFrame(strip: ReaderStrip, fitImage: Boolean) = layout { measurable, constraints ->
+    val image = strip.fittedPage?.takeIf { fitImage }
+    val width = image?.widthPx ?: constraints.maxWidth
+    val placeable = measurable.measure(Constraints.fixed(width, strip.heightPx))
+    layout(constraints.maxWidth, strip.itemHeightPx) {
+        placeable.placeRelative((constraints.maxWidth - width) / 2, 0)
+    }
 }
