@@ -11,6 +11,7 @@ import android.os.Process
 import android.util.Log
 import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
+import androidx.core.graphics.createBitmap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -64,7 +65,7 @@ internal class ReaderSuperResolution(context: Context) {
 
                 val hasAlpha = source.hasAlpha()
                 val colorSpace = source.colorSpace ?: ColorSpace.get(ColorSpace.Named.SRGB)
-                val output = Bitmap.createBitmap(
+                val output = createBitmap(
                     source.width * SUPER_RESOLUTION_SCALE,
                     rows.height * SUPER_RESOLUTION_SCALE,
                     Bitmap.Config.ARGB_8888,

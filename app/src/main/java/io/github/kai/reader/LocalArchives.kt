@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract.Document
+import androidx.core.net.toUri
 import java.io.Closeable
 import java.io.File
 import java.io.FileInputStream
@@ -73,7 +74,7 @@ internal class LocalArchives(private val resolver: ContentResolver, cacheDir: Fi
             return zip.readEntry(entry, signal) { read(prepared, it) }
         }
         if (!shareDirectory || page.remoteFile != null) return usePageZip(location, page, signal, ::decode)
-        val uri = Uri.parse(location.sourceUri)
+        val uri = location.sourceUri.toUri()
         val revision = sourceRevision(uri, signal) ?: return usePageZip(location, page, signal, ::decode)
         val key = uri to revision
         val batch = synchronized(thumbnailBatches) {
@@ -178,7 +179,7 @@ internal class LocalArchives(private val resolver: ContentResolver, cacheDir: Fi
         signal: CancellationSignal,
         read: (ZipFile) -> T,
     ): T = page.remoteFile?.let { useFileZip(it, signal, read) }
-        ?: useZip(Uri.parse(location.sourceUri), signal, read = read)
+        ?: useZip(location.sourceUri.toUri(), signal, read = read)
 
     private fun openSource(
         uri: Uri, signal: CancellationSignal, refreshSource: Boolean,

@@ -1,6 +1,8 @@
 package io.github.kai.reader
 
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -70,6 +72,72 @@ class RemoteRangeArchiveTest {
             reader.extract(source, null, index.version, "书/第2话/2.jpg", null, target) {}
             assertArrayEquals(firstPage, target.readBytes())
         }
+    }
+
+    @Test
+    fun preallocatedRangePageStillVerifiesContentAndDiscardsCorruption() = runBlocking {
+        val page = "distinct image data".toByteArray()
+        val archive = zip(listOf(Image("page.jpg", page, ZipEntry.STORED)))
+        val allocations = CopyOnWriteArrayList<Long>()
+        val allocator = RemoteSpaceAllocator { stream, bytes ->
+            allocations.add(bytes)
+            stream.channel.write(ByteBuffer.wrap(byteArrayOf(0)), bytes - 1)
+            stream.channel.position(bytes)
+        }
+        val endpoint = RangeEndpoint(Asset(archive), allocator = allocator)
+        val reader = RemoteRangeArchives(endpoint.transport)
+        val index = checkNotNull(reader.open(source, null))
+        val target = directory.newFile()
+
+        val info = reader.extract(source, null, index.version, "page.jpg", null, target) {}
+        assertArrayEquals(page, target.readBytes())
+        assertEquals(remoteDigest(page.decodeToString()), info.version.sha256)
+
+        val start = (0..archive.size - page.size).first { offset ->
+            page.indices.all { index -> archive[offset + index] == page[index] }
+        }
+        endpoint.asset = Asset(archive.copyOf().apply { this[start] = (this[start].toInt() xor 1).toByte() })
+        assertThrows(IOException::class.java) {
+            runBlocking { reader.extract(source, null, index.version, "page.jpg", null, target) {} }
+        }
+        assertEquals(listOf(page.size.toLong(), page.size.toLong()), allocations)
+        assertFalse(target.exists())
+    }
+
+    @Test
+    fun rangeAllocationQuotaFailureIsReportedForTheDestination() {
+        val original = IOException("allocation failed", IOException("write failed: EDQUOT (Disk quota exceeded)"))
+        val endpoint = RangeEndpoint(
+            Asset(zip(listOf(Image("page.jpg", "page".toByteArray(), ZipEntry.STORED)))),
+            allocator = RemoteSpaceAllocator { _, _ -> throw original },
+        )
+        val reader = RemoteRangeArchives(endpoint.transport)
+        val index = checkNotNull(runBlocking { reader.open(source, null) })
+        val target = directory.newFile()
+
+        val failure = assertThrows(IOException::class.java) {
+            runBlocking { reader.extract(source, null, index.version, "page.jpg", null, target) {} }
+        }
+
+        assertEquals("可用空间不足，无法暂存远程漫画页。", failure.message)
+        assertTrue(generateSequence<Throwable>(failure, Throwable::cause).any { it === original })
+        assertFalse(target.exists())
+    }
+
+    @Test
+    fun rangeProgressFailureIsNotMisclassifiedAsAWriteFailure() {
+        val endpoint = RangeEndpoint(Asset(zip(listOf(Image("page.jpg", "page".toByteArray(), ZipEntry.STORED)))))
+        val reader = RemoteRangeArchives(endpoint.transport)
+        val index = checkNotNull(runBlocking { reader.open(source, null) })
+        val target = directory.newFile()
+        val original = IOException("write failed: ENOSPC")
+
+        val failure = assertThrows(IOException::class.java) {
+            runBlocking { reader.extract(source, null, index.version, "page.jpg", null, target) { throw original } }
+        }
+
+        assertEquals(original.message, failure.message)
+        assertFalse(target.exists())
     }
 
     @Test
@@ -217,7 +285,11 @@ class RemoteRangeArchiveTest {
 
     private data class Reply(val range: String, val payload: ByteArray, val encoding: String? = null, val unknownLength: Boolean = false)
 
-    private class RangeEndpoint(@Volatile var asset: Asset, private val supportsRange: Boolean = true) {
+    private class RangeEndpoint(
+        @Volatile var asset: Asset,
+        private val supportsRange: Boolean = true,
+        allocator: RemoteSpaceAllocator = noRemoteSpaceAllocation,
+    ) {
         val requests = CopyOnWriteArrayList<RecordedRange>()
         @Volatile var afterRequest: (Request) -> Unit = {}
 
@@ -241,7 +313,7 @@ class RemoteRangeArchiveTest {
             }
             afterRequest(request)
             result
-        }.build())
+        }.build(), allocator)
     }
 
     private companion object {

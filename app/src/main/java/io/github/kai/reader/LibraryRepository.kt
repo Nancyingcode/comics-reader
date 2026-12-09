@@ -3,6 +3,7 @@ package io.github.kai.reader
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import androidx.core.net.toUri
 import androidx.room.Room
 import androidx.room.withTransaction
 import java.io.IOException
@@ -146,7 +147,7 @@ internal class LibraryRepository private constructor(context: Context) {
             if (wasLegacyBookRemoved(sourceKey)) continue
             if (dao.bookForSource(sourceKey, isArchive = false) != null) continue
             val indexed = try {
-                images.index(Uri.parse(tree), isArchive = false)
+                images.index(tree.toUri(), isArchive = false)
             } catch (failure: IOException) {
                 unavailable++
                 continue

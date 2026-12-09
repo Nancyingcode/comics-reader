@@ -4,6 +4,7 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketException
+import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -150,6 +151,183 @@ class RemoteTransportTest {
     }
 
     @Test
+    fun preallocatedDownloadChecksActualBytesAndDiscardsShortResponse() {
+        val source = RemoteLocation(parseRemoteUrl("https://dav.example/volume.cbz"))
+        val allocationSizes = CopyOnWriteArrayList<Long>()
+        val allocator = RemoteSpaceAllocator { stream, bytes ->
+            allocationSizes.add(bytes)
+            stream.channel.write(ByteBuffer.wrap(byteArrayOf(0)), bytes - 1)
+            stream.channel.position(bytes)
+        }
+        val transport = RemoteTransport(OkHttpClient.Builder().addInterceptor { chain ->
+            val body = object : ResponseBody() {
+                private val data = Buffer().writeUtf8("short")
+                override fun contentType() = null
+                override fun contentLength() = 12L
+                override fun source() = data
+            }
+            chain.response(200, body)
+        }.build(), allocator)
+        val target = directory.newFile()
+
+        assertThrows(IOException::class.java) { runBlocking { transport.download(source, null, target, null, null) {} } }
+
+        assertEquals(listOf(12L), allocationSizes)
+        assertFalse(target.exists())
+    }
+
+    @Test
+    fun knownLengthDownloadWritesFromStartOfPreallocatedFile() = runBlocking {
+        val source = RemoteLocation(parseRemoteUrl("https://dav.example/volume.cbz"))
+        val contents = "complete file"
+        val allocationSizes = CopyOnWriteArrayList<Long>()
+        val transport = RemoteTransport(OkHttpClient.Builder().addInterceptor { chain ->
+            chain.response(200, contents.toResponseBody())
+        }.build(), RemoteSpaceAllocator { stream, bytes ->
+            allocationSizes.add(bytes)
+            stream.channel.write(ByteBuffer.wrap(byteArrayOf(0)), bytes - 1)
+            stream.channel.position(bytes)
+        })
+        val target = directory.newFile()
+
+        val file = transport.download(source, null, target, null, null) {}
+
+        assertEquals(listOf(contents.length.toLong()), allocationSizes)
+        assertEquals(contents, target.readText())
+        assertEquals(remoteDigest(contents), file?.version?.sha256)
+    }
+
+    @Test
+    fun unknownLengthDownloadDoesNotPreallocate() = runBlocking {
+        val source = RemoteLocation(parseRemoteUrl("https://dav.example/volume.cbz"))
+        val allocations = CopyOnWriteArrayList<Long>()
+        val transport = RemoteTransport(OkHttpClient.Builder().addInterceptor { chain ->
+            val body = object : ResponseBody() {
+                private val data = Buffer().writeUtf8("unknown size")
+                override fun contentType() = null
+                override fun contentLength() = -1L
+                override fun source() = data
+            }
+            chain.response(200, body)
+        }.build(), RemoteSpaceAllocator { _, bytes -> allocations.add(bytes) })
+        val target = directory.newFile()
+
+        val file = transport.download(source, null, target, null, null) {}
+
+        assertTrue(allocations.isEmpty())
+        assertEquals("unknown size", target.readText())
+        assertEquals(12L, file?.version?.length)
+    }
+
+    @Test
+    fun allocationFailureDiscardsTheDownload() {
+        val source = RemoteLocation(parseRemoteUrl("https://dav.example/volume.cbz"))
+        val transport = RemoteTransport(OkHttpClient.Builder().addInterceptor { chain ->
+            chain.response(200, "contents".toResponseBody())
+        }.build(), RemoteSpaceAllocator { _, _ -> throw IOException("ENOSPC") })
+        val target = directory.newFile()
+
+        val failure = assertThrows(IOException::class.java) {
+            runBlocking { transport.download(source, null, target, null, null) {} }
+        }
+
+        assertTrue(checkNotNull(failure.message).contains("空间不足"))
+        assertFalse(target.exists())
+    }
+
+    @Test
+    fun ambiguousAllocationFailureReportsConfirmedSpaceShortage() {
+        val source = RemoteLocation(parseRemoteUrl("https://dav.example/volume.cbz"))
+        val original = IOException("allocation failed")
+        val allocator = RemoteSpaceAllocator { _, bytes ->
+            throw classifyRemoteAllocationFailure(original, bytes) { RemoteAllocationSpace(0, 4_600_000_000L) }
+        }
+        val transport = fakeTransport(allocator) { chain ->
+            val body = object : ResponseBody() {
+                private val data = Buffer()
+                override fun contentType() = null
+                override fun contentLength() = 100_000_000_000L
+                override fun source() = data
+            }
+            chain.response(200, body)
+        }
+        val target = directory.newFile()
+
+        val failure = assertThrows(IOException::class.java) {
+            runBlocking { transport.download(source, null, target, null, null) {} }
+        }
+
+        assertEquals("可用空间不足，无法下载远程文件。", failure.message)
+        assertTrue(generateSequence<Throwable>(failure, Throwable::cause).any { it === original })
+        assertFalse(target.exists())
+    }
+
+    @Test
+    fun missingDownloadDirectoryIsNotReportedAsAFullDisk() {
+        val source = RemoteLocation(parseRemoteUrl("https://dav.example/volume.cbz"))
+        val transport = fakeTransport { chain -> chain.response(200, "contents".toResponseBody()) }
+        val target = java.io.File(directory.root, "missing/volume.cbz")
+
+        val failure = assertThrows(IOException::class.java) {
+            runBlocking { transport.download(source, null, target, null, null) {} }
+        }
+
+        assertEquals("无法写入正在下载的远程文件。", failure.message)
+    }
+
+    @Test
+    fun downloadReadFailureIsNotMisclassifiedAsAWriteFailure() {
+        val source = RemoteLocation(parseRemoteUrl("https://dav.example/volume.cbz"))
+        val original = IOException("read failed: ENOSPC")
+        val transport = fakeTransport { chain ->
+            val body = object : ResponseBody() {
+                private val data = object : Source {
+                    override fun read(sink: Buffer, byteCount: Long): Long = throw original
+                    override fun timeout() = Timeout.NONE
+                    override fun close() = Unit
+                }.buffer()
+                override fun contentType() = null
+                override fun contentLength() = -1L
+                override fun source() = data
+            }
+            chain.response(200, body)
+        }
+        val target = directory.newFile()
+
+        val failure = assertThrows(RemoteUnavailable::class.java) {
+            runBlocking { transport.download(source, null, target, null, null) {} }
+        }
+
+        assertTrue(generateSequence<Throwable>(failure, Throwable::cause).any { it === original })
+        assertFalse(target.exists())
+    }
+
+    @Test
+    fun cancellingDuringAllocationWaitsForTheWriterAndDiscardsItsFile() = runBlocking {
+        val source = RemoteLocation(parseRemoteUrl("https://dav.example/volume.cbz"))
+        val allocating = CompletableDeferred<Unit>()
+        val releaseAllocation = CountDownLatch(1)
+        val transport = RemoteTransport(OkHttpClient.Builder().addInterceptor { chain ->
+            chain.response(200, "contents".toResponseBody())
+        }.build(), RemoteSpaceAllocator { stream, bytes ->
+            stream.channel.write(ByteBuffer.wrap(byteArrayOf(0)), bytes - 1)
+            allocating.complete(Unit)
+            check(releaseAllocation.await(5, TimeUnit.SECONDS))
+        })
+        val target = directory.newFile()
+        val job = launch { transport.download(source, null, target, null, null) {} }
+        try {
+            withTimeout(5000) { allocating.await() }
+            job.cancel()
+            assertTrue(target.exists())
+        } finally {
+            releaseAllocation.countDown()
+        }
+        withTimeout(5000) { job.join() }
+        assertFalse(target.exists())
+    }
+
+    @Test
     fun conflictingDavLengthDisablesConditionalRequestAndRejectsAnUnexpected304() {
         val account = RemoteAccount(webDavRoot("https://dav.example/", "comics"), "", "")
         val source = RemoteLocation(parseRemoteUrl("https://dav.example/comics/volume.cbz"), "account")
@@ -231,7 +409,13 @@ class RemoteTransportTest {
         val expected = RemoteVersion(etag = tag, length = 4, rangeUrlKey = remoteDigest(source.url.toString()))
         val target = directory.newFile()
         var requests = 0
-        val transport = fakeTransport { chain ->
+        val allocations = CopyOnWriteArrayList<Long>()
+        val allocator = RemoteSpaceAllocator { stream, bytes ->
+            allocations.add(bytes)
+            stream.channel.write(ByteBuffer.wrap(byteArrayOf(0)), bytes - 1)
+            stream.channel.position(bytes)
+        }
+        val transport = fakeTransport(allocator) { chain ->
             val body = if (++requests == 1) {
                 object : ResponseBody() {
                     private val partial = object : Source {
@@ -260,10 +444,14 @@ class RemoteTransportTest {
         }
 
         transport.archiveRange(source, account, 0, 4, expected, discard = { target.delete() }) { input ->
-            target.outputStream().use { input.copyTo(it) }
+            target.outputStream().use { stream ->
+                stream.allocateRemoteBytes(transport.spaceAllocator, 4)
+                input.copyTo(stream)
+            }
         }
 
         assertEquals(2, requests)
+        assertEquals(listOf(4L, 4L), allocations)
         assertEquals("1234", target.readText())
     }
 
@@ -397,8 +585,10 @@ class RemoteTransportTest {
         assertFalse(target.exists())
     }
 
-    private fun fakeTransport(simulate: (Interceptor.Chain) -> Response): RemoteTransport =
-        RemoteTransport(OkHttpClient.Builder().addInterceptor(simulate).build())
+    private fun fakeTransport(
+        allocator: RemoteSpaceAllocator = noRemoteSpaceAllocation,
+        simulate: (Interceptor.Chain) -> Response,
+    ): RemoteTransport = RemoteTransport(OkHttpClient.Builder().addInterceptor(simulate).build(), allocator)
 
     private fun Interceptor.Chain.response(
         status: Int,

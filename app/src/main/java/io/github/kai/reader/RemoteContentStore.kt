@@ -35,9 +35,9 @@ internal class RemoteContentStore(
     private val ordinary: File,
     private val offline: File,
     private val ordinaryLimit: Long = 1024L * 1024 * 1024,
+    private val parts: File = File(offline, "downloads"),
 ) {
     private val guard = Any()
-    private val parts = File(ordinary, "incoming")
     private val archiveParts = File(offline, "incoming")
     private val pins = mutableMapOf<File, Int>()
     private val evictAfterClose = mutableSetOf<File>()
@@ -47,8 +47,9 @@ internal class RemoteContentStore(
 
     init {
         // Incomplete downloads have no valid index after process death and cannot be resumed.
-        parts.listFiles()?.forEach(File::delete)
-        archiveParts.listFiles()?.forEach(File::deleteRecursively)
+        cleanAbandonedDownloads(File(ordinary, "incoming"))
+        cleanAbandonedDownloads(parts)
+        cleanAbandonedOfflineSaves(archiveParts)
         offline.listFiles().orEmpty().filter { it.name.isRemoteDigest() }.forEach { directory ->
             removeOfflineVersions(directory, keep = currentOfflineDirectory(directory))
         }
@@ -380,10 +381,26 @@ internal class RemoteContentStore(
     )
 
     companion object {
+        private val stagingRecoveryLock = Any()
+        private val recoveredStagingDirectories = mutableSetOf<File>()
         private const val CURRENT = "latest"
         private const val OFFLINE_INFO = "chapter"
         const val OFFLINE_ARCHIVE = "archive.zip"
         private val snapshotName = Regex("snapshot-[0-9a-f-]{36}")
+
+        private fun cleanAbandonedDownloads(directory: File) = synchronized(stagingRecoveryLock) {
+            if (!recoveredStagingDirectories.add(directory.absoluteFile.normalize())) return@synchronized
+            directory.listFiles().orEmpty().filter { file ->
+                file.isFile && file.name.startsWith("download-") && file.name.endsWith(".part")
+            }.forEach(File::delete)
+        }
+
+        private fun cleanAbandonedOfflineSaves(directory: File) = synchronized(stagingRecoveryLock) {
+            if (!recoveredStagingDirectories.add(directory.absoluteFile.normalize())) return@synchronized
+            directory.listFiles().orEmpty().filter { file ->
+                file.isDirectory && file.name.startsWith("save-")
+            }.forEach(File::deleteRecursively)
+        }
 
         fun offlineImageName(index: Int): String = "page-$index.image"
     }
