@@ -6,6 +6,42 @@ import org.junit.Test
 
 class ReaderSuperResolutionDisplayTest {
     @Test
+    fun fittedLongPageEnhancesAtTheSameSamplingScaleAsTheDisplayedImage() {
+        val page = ReaderPage("long", "long.jpg", 960, 64_800)
+        val strip = ReaderLayout(listOf(page), 1922, 1082, fitFullPage = true).strip(0)
+        val regions = superResolutionRegions(strip, 0 until strip.heightPx)
+
+        assertEquals(3, regions.size)
+        assertEquals(0, regions.first().top)
+        assertEquals(page.height, regions.last().bottom)
+        val sample = boundedImageSampleSize(page.width, page.height, checkNotNull(strip.fittedPage).widthPx)
+        for (region in regions) {
+            assertEquals(sample, region.sampleSize)
+            assertEquals(sample, boundedImageSampleSize(page.width, region.paddedBottom - region.paddedTop, region.targetWidth))
+        }
+    }
+
+    @Test
+    fun fittedNarrowPageKeepsTheOriginalWhenRegionsCannotReproduceTheSampleGrid() {
+        val page = ReaderPage("thin", "thin.png", 1, 100_000)
+        val strip = ReaderLayout(listOf(page), 1922, 1082, fitFullPage = true).strip(0)
+
+        assertTrue(superResolutionRegions(strip, 0 until strip.heightPx).isEmpty())
+    }
+
+    @Test
+    fun aLargeSourceScaledToATinyViewportUsesOneRegionWithoutRowOverflow() {
+        val page = ReaderPage("big", "big.png", Int.MAX_VALUE, Int.MAX_VALUE)
+        val strip = ReaderLayout(listOf(page), 3, 4, fitFullPage = true).strip(0)
+        val region = superResolutionRegions(strip, 0 until strip.heightPx).single()
+        val allRows = SuperResolutionRows(0, page.height)
+
+        assertEquals(0, region.paddedTop)
+        assertEquals(page.height, region.paddedBottom)
+        assertEquals(listOf(allRows), region.bands(allRows))
+    }
+
+    @Test
     fun partialViewportSelectsOnlyItsOverlappingRegions() {
         val strip = ReaderStrip(ReaderPage("page", "page", 384, 1800), 1, 200, 1600, 1400, false)
         val visible = 710 until 900

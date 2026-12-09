@@ -15,6 +15,8 @@ internal data class ReaderStrip(
     val sourceBottom: Int,
     val heightPx: Int,
     val keepRecentBitmap: Boolean,
+    val fittedPage: FittedPage? = null,
+    val itemHeightPx: Int = heightPx,
 ) {
     fun previewSlice(previewHeight: Int): ReaderPreviewSlice {
         val previewRowsPerSourceRow = previewHeight.toDouble() / page.height
@@ -25,6 +27,19 @@ internal data class ReaderStrip(
         val endRow = (ceil(bottom).toInt() + 1).coerceAtMost(previewHeight)
         return ReaderPreviewSlice(firstRow, endRow - firstRow, top - firstRow, bottom - top)
     }
+}
+
+internal data class FittedPage(val widthPx: Int, val heightPx: Int)
+
+private fun ReaderPage.fitInPortraitViewport(widthPx: Int, heightPx: Int): FittedPage {
+    // 头显可能保留横向二维窗口，正文仍使用居中的 3:4 竖向阅读区。
+    val maxWidth = minOf(widthPx.toLong(), (heightPx * 3L / 4).coerceAtLeast(1))
+    val scaledWidth = (heightPx.toLong() * width + height / 2) / height
+    val scaledHeight = (maxWidth * height + width / 2) / width
+    return FittedPage(
+        minOf(maxWidth, scaledWidth).coerceAtLeast(1).toInt(),
+        minOf(heightPx.toLong(), scaledHeight).coerceAtLeast(1).toInt(),
+    )
 }
 
 internal data class ReaderPreviewSlice(
@@ -59,6 +74,7 @@ internal class ReaderLayout(
     pages: List<ReaderPage>,
     val widthPx: Int,
     val viewportHeightPx: Int,
+    private val fitFullPage: Boolean = false,
 ) {
     init {
         require(pages.isNotEmpty())
@@ -74,7 +90,7 @@ internal class ReaderLayout(
         var startPx = 0L
         var firstStrip = 0
         pages.forEachIndexed { index, page ->
-            val span = PageSpan(page, index + 1, widthPx, stripHeightPx, viewportHeightPx, startPx, firstStrip)
+            val span = PageSpan(page, index + 1, widthPx, stripHeightPx, viewportHeightPx, startPx, firstStrip, fitFullPage)
             add(span)
             startPx = Math.addExact(startPx, span.heightPx)
             firstStrip = Math.addExact(firstStrip, span.stripCount)
@@ -83,7 +99,10 @@ internal class ReaderLayout(
     private val spansById = spans.associateBy { it.page.id }
     val pageCount: Int get() = spans.size
     val stripCount = spans.last().let { it.firstStrip + it.stripCount }
-    val scrollablePx = spans.last().let { (it.startPx + it.heightPx - viewportHeightPx).coerceAtLeast(0) }
+    // 仅在章尾保留最后一页对齐页首所需的空间，相邻漫画之间按实际图高衔接。
+    val scrollablePx = spans.last().let {
+        if (fitFullPage) it.startPx else (it.startPx + it.heightPx - viewportHeightPx).coerceAtLeast(0)
+    }
 
     fun stripKey(index: Int): String {
         val span = pageAtStrip(index)
@@ -95,13 +114,16 @@ internal class ReaderLayout(
         val stripInPage = index - span.firstStrip
         val top = span.sourceEdge(stripInPage)
         val bottom = span.sourceEdge(stripInPage + 1)
+        val height = (span.displayEdge(stripInPage + 1) - span.displayEdge(stripInPage)).toInt()
         return ReaderStrip(
             page = span.page,
             pageNumber = span.pageNumber,
             sourceTop = top,
             sourceBottom = bottom,
-            heightPx = (span.displayEdge(stripInPage + 1) - span.displayEdge(stripInPage)).toInt(),
+            heightPx = height,
             keepRecentBitmap = span.isLongPage && !span.supportsPreview,
+            fittedPage = span.fittedPage,
+            itemHeightPx = if (fitFullPage && index == stripCount - 1) viewportHeightPx else height,
         )
     }
 
@@ -124,8 +146,14 @@ internal class ReaderLayout(
         return atPixels(span.startPx + stripTop + offsetPx)
     }
 
-    fun atProgress(progress: Double): ReaderLocation =
-        atPixels((progress.unitFraction() * scrollablePx).roundToLong())
+    fun atProgress(progress: Double): ReaderLocation {
+        val fraction = progress.unitFraction()
+        if (fitFullPage) {
+            val pageIndex = (fraction * spans.lastIndex).roundToLong().toInt()
+            return atPixels(spans[pageIndex].startPx)
+        }
+        return atPixels((fraction * scrollablePx).roundToLong())
+    }
 
     fun stepReading(from: ReaderLocation, direction: Int, turnPage: Boolean): ReaderLocation {
         require(direction == -1 || direction == 1)
@@ -170,7 +198,10 @@ internal class ReaderLayout(
     fun restoreViewport(previous: ReaderLocation?, initial: ReadingAnchor?): ReaderLocation {
         // 工具栏收放或补齐页面尺寸会改变可滚动范围，原先停在章尾时仍须显示最后一行。
         if (previous?.progress == 1.0) return atProgress(1.0)
-        return atAnchor(previous?.anchor ?: initial)
+        val anchor = previous?.anchor ?: initial
+        // 旧版头显的进度可能在半页处，重新进入整页阅读时从该页页首展示。
+        if (fitFullPage && previous == null) return atAnchor(anchor?.copy(fraction = 0.0))
+        return atAnchor(anchor)
     }
 
     fun atAnchor(anchor: ReadingAnchor?): ReaderLocation {
@@ -186,12 +217,18 @@ internal class ReaderLayout(
         val span = spans[if (result >= 0) result else -result - 2]
         val yInPage = position - span.startPx
         val stripInPage = span.stripAt(yInPage)
+        val fraction = yInPage.toDouble() / span.heightPx
+        val progress = when {
+            scrollablePx == 0L -> 0.0
+            fitFullPage -> (span.pageNumber - 1 + fraction) / spans.lastIndex
+            else -> position.toDouble() / scrollablePx
+        }
         return ReaderLocation(
             stripIndex = span.firstStrip + stripInPage,
             offsetPx = (yInPage - span.displayEdge(stripInPage)).toInt(),
             pageNumber = span.pageNumber,
-            anchor = ReadingAnchor(span.page.id, yInPage.toDouble() / span.heightPx),
-            progress = if (scrollablePx == 0L) 0.0 else position.toDouble() / scrollablePx,
+            anchor = ReadingAnchor(span.page.id, fraction),
+            progress = progress,
         )
     }
 
@@ -209,16 +246,18 @@ private class PageSpan(
     viewportHeightPx: Int,
     val startPx: Long,
     val firstStrip: Int,
+    fitFullPage: Boolean,
 ) {
     init {
         require(page.width > 0 && page.height > 0)
     }
 
-    val heightPx = projectedHeight(page.height).coerceAtLeast(1)
+    val fittedPage = if (fitFullPage) page.fitInPortraitViewport(widthPx, viewportHeightPx) else null
+    val heightPx = fittedPage?.heightPx?.toLong() ?: projectedHeight(page.height).coerceAtLeast(1)
     val isLongPage = heightPx > 2L * viewportHeightPx
     private val previewLimit = if (page.isBaselineJpeg) MAX_JPEG_PREVIEW_SOURCE_PIXELS else MAX_OTHER_PREVIEW_SOURCE_PIXELS
     val supportsPreview = isLongPage && page.width.toLong() * page.height <= previewLimit
-    private val rowsPerStrip = stripRows(stripHeightPx)
+    private val rowsPerStrip = if (fitFullPage) page.height.toLong() else stripRows(stripHeightPx)
     val stripCount: Int = run {
         val rawCount = ((page.height - 1) / rowsPerStrip + 1).toInt()
         val lastTop = (rawCount - 1) * rowsPerStrip

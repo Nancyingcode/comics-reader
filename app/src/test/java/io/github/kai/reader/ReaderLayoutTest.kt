@@ -9,6 +9,94 @@ import org.junit.Test
 
 class ReaderLayoutTest {
     @Test
+    fun picoLandscapeWindowFitsEverySourceRowInsideAPortraitReadingArea() {
+        val pages = listOf(
+            ReaderPage("portrait", "portrait.jpg", 800, 1200),
+            ReaderPage("spread", "spread.png", 1600, 800),
+            ReaderPage("scroll", "scroll.webp", 320, 64_000),
+        )
+        val layout = ReaderLayout(pages, 1922, 1082, fitFullPage = true)
+
+        assertEquals(pages.size, layout.stripCount)
+        pages.forEachIndexed { index, page ->
+            val strip = layout.strip(index)
+            val fitted = checkNotNull(strip.fittedPage)
+            assertEquals(page, strip.page)
+            assertEquals(0, strip.sourceTop)
+            assertEquals(page.height, strip.sourceBottom)
+            assertEquals(fitted.heightPx, strip.heightPx)
+            assertEquals(strip.heightPx, strip.itemHeightPx)
+        }
+        val portrait = checkNotNull(layout.strip(0).fittedPage)
+        assertEquals(721, portrait.widthPx)
+        assertEquals(1082, portrait.heightPx)
+        val spread = checkNotNull(layout.strip(1).fittedPage)
+        assertEquals(1082 * 0.75, spread.widthPx.toDouble(), 0.5)
+        assertEquals(406, spread.heightPx)
+        assertEquals((portrait.heightPx + spread.heightPx).toLong(), layout.scrollablePx)
+        assertEquals(layout.atStrip(2, 0), layout.atStrip(1, spread.heightPx))
+        assertEquals(0.5, layout.atStrip(1, 0).progress, 0.0)
+        val scroll = checkNotNull(layout.strip(2).fittedPage)
+        assertEquals(5, scroll.widthPx)
+        assertEquals(1082, scroll.heightPx)
+    }
+
+    @Test
+    fun picoPortraitWindowFitsWidePagesToTheAvailableWidth() {
+        val page = ReaderPage("spread", "spread.png", 1600, 800)
+        val layout = ReaderLayout(listOf(page), 1082, 1922, fitFullPage = true)
+        val fitted = checkNotNull(layout.strip(0).fittedPage)
+
+        assertEquals(1082, fitted.widthPx)
+        assertEquals(541, fitted.heightPx)
+        assertEquals(1922, layout.strip(0).itemHeightPx)
+        assertEquals(0L, layout.scrollablePx)
+    }
+
+    @Test
+    fun picoControllerAndSliderLandOnWholePagesIncludingTheChapterEnds() {
+        val pages = listOf(1200, 64_000, 400).mapIndexed { index, height ->
+            ReaderPage("page-$index", "$index.png", 800, height)
+        }
+        val layout = ReaderLayout(pages, 1922, 1082, fitFullPage = true)
+        val first = layout.atStrip(0, 0)
+        val middle = layout.atStrip(1, 0)
+        val last = layout.atStrip(2, 0)
+
+        assertEquals(2164L, layout.scrollablePx)
+        assertEquals(ReadingAnchor(pages[1].id, 0.0), middle.anchor)
+        assertEquals(first, layout.stepReading(first, -1, true))
+        assertEquals(middle, layout.stepReading(first, 1, true))
+        assertEquals(last, layout.stepReading(middle, 1, true))
+        assertEquals(last, layout.stepReading(last, 1, true))
+        assertEquals(middle, layout.stepReading(last, -1, true))
+        assertEquals(first, layout.atProgress(0.0))
+        assertEquals(first, layout.atProgress(0.20))
+        assertEquals(middle, layout.atProgress(0.30))
+        assertEquals(middle, layout.atProgress(0.70))
+        assertEquals(last, layout.atProgress(0.80))
+        assertEquals(last, layout.atProgress(1.0))
+    }
+
+    @Test
+    fun picoRestoresAnOldInteriorAnchorAndRefitsThePageWhenControlsOpen() {
+        val pages = (1..3).map { ReaderPage("page-$it", "$it.png", 800, 1600) }
+        val fullscreen = ReaderLayout(pages, 1922, 1082, fitFullPage = true)
+        val withControls = ReaderLayout(pages, 1922, 840, fitFullPage = true)
+        val reopened = fullscreen.restoreViewport(null, ReadingAnchor(pages[1].id, 0.75))
+
+        assertEquals(fullscreen.atStrip(1, 0), reopened)
+        assertEquals(ReadingAnchor(pages[1].id, 0.0), reopened.anchor)
+        val resized = withControls.restoreViewport(reopened, null)
+        assertEquals(withControls.atStrip(1, 0), resized)
+        val fitted = checkNotNull(withControls.strip(resized.stripIndex).fittedPage)
+        assertEquals(420, fitted.widthPx)
+        assertEquals(840, fitted.heightPx)
+        assertEquals(reopened, fullscreen.restoreViewport(resized, null))
+        assertEquals(withControls.atStrip(2, 0), withControls.restoreViewport(fullscreen.atProgress(1.0), null))
+    }
+
+    @Test
     fun controllerTurnsAtPageBoundariesWithoutSkippingLongImages() {
         val pages = listOf(600, 2800, 300).mapIndexed { index, height ->
             ReaderPage("page-$index", "$index.png", 1000, height)

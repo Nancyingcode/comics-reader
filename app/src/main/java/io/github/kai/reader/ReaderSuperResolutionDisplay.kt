@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.unit.IntSize
 import java.io.File
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -56,16 +57,19 @@ internal data class SuperResolutionRegion(
 internal fun superResolutionRegions(strip: ReaderStrip, visibleRows: IntRange): List<SuperResolutionRegion> {
     if (visibleRows.isEmpty()) return emptyList()
     val width = strip.page.width
-    var sample = 1
+    // 整页长图的所有行同时可见，采用正文的采样尺度，避免为缩略后的页面保留整张原图的超分结果。
+    var sample = strip.fittedPage?.let { boundedImageSampleSize(width, strip.page.height, it.widthPx) } ?: 1
     while ((width - 1) / sample + 1 > SUPER_RESOLUTION_MAX_EDGE) sample *= 2
     val sampledWidth = (width - 1) / sample + 1
     val targetWidth = width / sample
-    val paddedRows = SUPER_RESOLUTION_CONTEXT * sample
+    // 极窄长图可能因高度限制采样到不足一列，区域解码无法按宽度复用该采样网格。
+    if (targetWidth == 0) return emptyList()
+    val paddedRows = SUPER_RESOLUTION_CONTEXT * sample.toLong()
     val alignment = maxOf(2, sample)
     val sampledHeightLimit = minOf(SUPER_RESOLUTION_MAX_EDGE, SUPER_RESOLUTION_MAX_INPUT_PIXELS / sampledWidth)
     // Align the decoder to a single sample grid, including WebP's even top rows, across adjacent strips.
-    val sourceRows = (sampledHeightLimit - 2 * SUPER_RESOLUTION_CONTEXT) * sample - alignment
-    val rowsPerRegion = sourceRows / alignment * alignment
+    val sourceRows = (sampledHeightLimit - 2 * SUPER_RESOLUTION_CONTEXT) * sample.toLong() - alignment
+    val rowsPerRegion = (sourceRows / alignment * alignment).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     val visible = strip.sourceRows(visibleRows)
     return buildList {
         var row = strip.sourceTop + (visible.top - strip.sourceTop) / rowsPerRegion * rowsPerRegion
@@ -76,7 +80,7 @@ internal fun superResolutionRegions(strip: ReaderStrip, visibleRows: IntRange): 
             add(SuperResolutionRegion(
                 top = row,
                 bottom = bottom,
-                paddedTop = topWithContext - topWithContext % alignment,
+                paddedTop = (topWithContext - topWithContext % alignment).toInt(),
                 paddedBottom = minOf(bottomWithContext, strip.page.height.toLong()).toInt(),
                 targetWidth = targetWidth,
                 sampleSize = sample,
@@ -96,12 +100,11 @@ private fun ReaderStrip.sourceRows(visibleRows: IntRange): SuperResolutionRows {
 internal fun SuperResolutionRegion.bands(visible: SuperResolutionRows): List<SuperResolutionRows> {
     val wholeRegion = SuperResolutionRows(top, bottom)
     val decodedHeight = (paddedBottom - paddedTop - 1) / sampleSize + 1
+    if (decodedHeight <= SUPER_RESOLUTION_TILE_SIZE) return listOf(wholeRegion)
     val alignment = maxOf(2, sampleSize)
     val sampledRows = minOf(SUPER_RESOLUTION_TILE_SIZE, FIRST_BAND_TARGET_PIXELS / targetWidth) - 2 * FILTER_CONTEXT_ROWS
     val firstRows = (sampledRows * sampleSize / alignment * alignment).coerceAtLeast(alignment)
-    val canSplit = decodedHeight > SUPER_RESOLUTION_TILE_SIZE &&
-        wholeRegion.height >= firstRows + maxOf(firstRows / 4, alignment)
-    if (!canSplit) return listOf(wholeRegion)
+    if (wholeRegion.height < firstRows + maxOf(firstRows / 4, alignment)) return listOf(wholeRegion)
 
     // Give the first band room to show detail past the top edge while fitting in one native tile row.
     val firstOffset = minOf(wholeRegion.height / 3, wholeRegion.height - firstRows) / alignment * alignment
@@ -235,6 +238,10 @@ internal fun SuperResolutionLayer(
     allowInference: Boolean,
 ) {
     val regions = remember(strip, visibleRows) { superResolutionRegions(strip, visibleRows) }
+    if (strip.fittedPage != null) {
+        FittedPageEnhancement(strip, regions, images, enhancement, colorFilter, allowInference)
+        return
+    }
     val visible = remember(strip, visibleRows) { strip.sourceRows(visibleRows) }
     for (region in regions) {
         key(strip.page, region, enhancement) {
@@ -260,6 +267,33 @@ internal fun SuperResolutionLayer(
 }
 
 @Composable
+private fun FittedPageEnhancement(
+    strip: ReaderStrip,
+    regions: List<SuperResolutionRegion>,
+    images: LocalImages,
+    enhancement: ReaderEnhancement,
+    colorFilter: ColorFilter?,
+    allowInference: Boolean,
+) {
+    // 头显整页同时可见，逐带替换会在原图与增强图之间留下多条清晰度分界线。
+    var ready by remember(strip, regions, images, enhancement) { mutableStateOf(emptyList<EnhancedBand>()) }
+    LaunchedEffect(strip, regions, images, enhancement, allowInference) {
+        if (!allowInference || ready.isNotEmpty()) return@LaunchedEffect
+        val completed = ArrayList<EnhancedBand>(regions.size)
+        for (region in regions) {
+            val band = SuperResolutionRows(region.top, region.bottom)
+            enhancement.enhance(images, strip, region, listOf(band)) { _, result -> completed.add(result) }
+            if (enhancement.failed) return@LaunchedEffect
+        }
+        ready = completed
+    }
+    ready.forEachIndexed { index, result ->
+        val region = regions[index]
+        EnhancedRegion(strip, region, SuperResolutionRows(region.top, region.bottom), result, colorFilter)
+    }
+}
+
+@Composable
 private fun EnhancedRegion(
     strip: ReaderStrip,
     region: SuperResolutionRegion,
@@ -271,8 +305,9 @@ private fun EnhancedRegion(
     val background = MaterialTheme.colorScheme.surface
     Canvas(Modifier.fillMaxSize()) {
         val rowScale = size.height / (strip.sourceBottom - strip.sourceTop)
-        val top = (band.top - strip.sourceTop) * rowScale
-        val bottom = (band.bottom - strip.sourceTop) * rowScale
+        // 相邻带共用整数像素裁剪边界，避免分数像素在头显合成时露出底色。
+        val top = ((band.top - strip.sourceTop) * rowScale).roundToInt().toFloat()
+        val bottom = ((band.bottom - strip.sourceTop) * rowScale).roundToInt().toFloat()
         val paddedOrigin = (region.paddedTop - strip.sourceTop) * rowScale
         val paddedHeight = (region.paddedBottom - region.paddedTop) * rowScale
         val sampleScale = paddedHeight / result.decodedHeight
