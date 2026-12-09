@@ -55,8 +55,16 @@ internal fun RemoteSourceDialog(
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedTextField(url, { url = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
                     label = { Text(if (webDav) "服务地址" else "压缩包链接") },
+                    placeholder = { if (webDav) Text("https://") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
                 if (webDav) {
+                    if (url.trimStart().startsWith("http:", ignoreCase = true)) {
+                        Text("HTTP 明文传输，漫画和登录信息可能被窃取或篡改。建议使用 HTTPS。",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    } else {
+                        Text("建议使用 HTTPS 加密连接。", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     OutlinedTextField(rootPath, { rootPath = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                         label = { Text("根目录（可选）") })
                     OutlinedTextField(username, { username = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
@@ -64,9 +72,6 @@ internal fun RemoteSourceDialog(
                     OutlinedTextField(password, { password = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                         label = { Text("密码（可选）") }, visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                    if (url.trimStart().startsWith("http://", ignoreCase = true)) {
-                        Text("HTTP 会以明文传输漫画和登录信息。", style = MaterialTheme.typography.bodySmall)
-                    }
                 }
             }
         }, confirmButton = {
@@ -121,6 +126,10 @@ private fun SavedWebDavConnections(
                     if (connection.username.isNotEmpty()) {
                         Text(connection.username, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (url.scheme == "http") {
+                        Text("HTTP 明文传输，漫画和登录信息可能被窃取或篡改。建议使用 HTTPS。",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                     }
                 }
                 Text("重连", color = MaterialTheme.colorScheme.primary)
