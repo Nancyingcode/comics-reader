@@ -161,8 +161,7 @@ internal class RemoteTransport(client: OkHttpClient = OkHttpClient()) {
                 response.checkStatus()
                 throw IOException("服务器未提供有效的 WebDAV 目录列表。")
             }
-            val body = response.body ?: throw IOException("服务器返回空的 WebDAV 目录列表。")
-            body.byteStream().use { parseDavListing(it, folder.copy(url = response.request.url), account) }
+            response.body.byteStream().use { parseDavListing(it, folder.copy(url = response.request.url), account) }
         }
 
     suspend fun archiveTail(
@@ -223,7 +222,7 @@ internal class RemoteTransport(client: OkHttpClient = OkHttpClient()) {
                 ?: throw RemoteRangeUnsupported()
             if (expected != null && range.total != expected.length) throw RemoteContentChanged()
             if (!requested.matches(range)) throw RemoteRangeUnsupported()
-            val body = response.body ?: throw RemoteRangeUnsupported()
+            val body = response.body
             val declaredBytes = body.contentLength()
             val multipart = body.contentType()?.let { it.type == "multipart" && it.subtype == "byteranges" } == true
             if (multipart || declaredBytes >= 0 && declaredBytes != range.count) throw RemoteRangeUnsupported()
@@ -275,7 +274,7 @@ internal class RemoteTransport(client: OkHttpClient = OkHttpClient()) {
             if (encoding != null && !encoding.equals("identity", ignoreCase = true)) {
                 throw IOException("服务器未返回文件的原始字节。")
             }
-            val body = response.body ?: throw IOException("服务器返回空文件。")
+            val body = response.body
             val responseVersion = RemoteVersion(
                 etag = response.header("ETag").asEntityTag(),
                 modified = response.header("Last-Modified").asModifiedDate(),
