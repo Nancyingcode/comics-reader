@@ -123,12 +123,6 @@ internal fun ChapterProgressPanel(
         shape = RoundedCornerShape(16.dp),
     ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-            Text(
-                label,
-                modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 4.dp),
-                style = MaterialTheme.typography.labelLarge,
-                maxLines = 1,
-            )
             Box(Modifier.fillMaxWidth()) {
                 Slider(
                     value = progress,
