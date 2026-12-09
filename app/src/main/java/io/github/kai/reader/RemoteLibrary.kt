@@ -2,11 +2,14 @@ package io.github.kai.reader
 
 import android.content.Context
 import android.os.CancellationSignal
+import android.os.storage.StorageManager
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -22,10 +25,18 @@ internal class RemoteOpenedChapter(
 }
 
 internal class RemoteLibrary(context: Context, private val archives: LocalArchives) {
-    private val client = RemoteTransport()
+    private val space = AndroidRemoteSpaceAllocator(
+        checkNotNull(context.getSystemService(StorageManager::class.java)), context.filesDir,
+    )
+    private val client = RemoteTransport(spaceAllocator = space)
     private val rangeArchives = RemoteRangeArchives(client)
     private val accounts = RemoteAccounts(File(context.noBackupFilesDir, "reader-webdav"))
-    private val content = RemoteContentStore(File(context.cacheDir, "reader-remote"), File(context.filesDir, "reader-offline"))
+    // Active temporary files cannot live in cacheDir: allocating space may make Android evict them.
+    private val content = RemoteContentStore(
+        File(context.cacheDir, "reader-remote"),
+        File(context.filesDir, "reader-offline"),
+        parts = File(context.noBackupFilesDir, "reader-remote-downloads"),
+    )
     private val fileLocks = Array(64) { Mutex() }
     private val offlineLocks = Array(32) { Mutex() }
     private val archivePageLocks = Array(32) { Mutex() }
@@ -421,9 +432,10 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         val opened = openArchiveCopy(chapter, archived, location, onProgress, allowCachedArchive = true)
         opened.file.use { file ->
             val snapshot = opened.chapter.withoutBackingFiles()
-            return readOn(Dispatchers.IO) { signal ->
-                copyVerified(file, File(part, RemoteContentStore.OFFLINE_ARCHIVE), signal)
-                signal.throwIfCanceled()
+            return withContext(Dispatchers.IO) {
+                val context = currentCoroutineContext()
+                copyVerified(file, File(part, RemoteContentStore.OFFLINE_ARCHIVE), space, context::ensureActive)
+                context.ensureActive()
                 content.publishOffline(part, snapshot, file.info)
                 snapshot
             }
@@ -446,9 +458,12 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
                 onProgress(RemoteDownloadProgress(start + progress.downloadedBytes, expectedTotal))
             }).use { file ->
                 val prepared = prepareImage(page, file)
+                val destination = File(part, RemoteContentStore.offlineImageName(position))
+                withContext(Dispatchers.IO) {
+                    val context = currentCoroutineContext()
+                    copyVerified(file, destination, space, context::ensureActive)
+                }
                 readOn(Dispatchers.IO) { signal ->
-                    val destination = File(part, RemoteContentStore.offlineImageName(position))
-                    copyVerified(file, destination, signal)
                     validateOfflineImage(destination, prepared, signal)
                 }
                 bytes += checkNotNull(file.info.version.length)
@@ -457,8 +472,8 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         }
         onProgress(RemoteDownloadProgress(bytes, expectedTotal ?: bytes))
         val saved = index.copy(pages = pages)
-        return readOn(Dispatchers.IO) { signal ->
-            signal.throwIfCanceled()
+        return withContext(Dispatchers.IO) {
+            currentCoroutineContext().ensureActive()
             content.publishOffline(part, saved, archive = null)
             saved
         }
@@ -581,33 +596,38 @@ private fun validateDownloadedImage(file: File, signal: CancellationSignal) {
     if (bounds == null) throw IOException("下载的文件不是可读的 JPG、PNG 或 WebP 图片。")
 }
 
-private fun copyVerified(source: RemoteFileLease, destination: File, signal: CancellationSignal) {
+internal fun copyVerified(
+    source: RemoteFileLease,
+    destination: File,
+    allocator: RemoteSpaceAllocator,
+    checkCancellation: () -> Unit,
+) {
     val expected = checkNotNull(source.info.version.length)
-    val checkSpace = checkNotNull(destination.parentFile)
-    if (expected > checkSpace.usableSpace) throw IOException("可用空间不足，无法保存离线章节。")
+    val writes = RemoteWriteFailures("可用空间不足，无法保存离线章节。")
     val sha = MessageDigest.getInstance("SHA-256")
     var copied = 0L
-    try {
-        source.file.inputStream().buffered().use { input ->
-            destination.outputStream().use { stream ->
-                val output = stream.buffered()
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    signal.throwIfCanceled()
-                    val size = input.read(buffer)
-                    if (size < 0) break
-                    if (copied + size > expected) throw IOException("远程缓存文件已损坏，请重新下载。")
-                    output.write(buffer, 0, size)
-                    sha.update(buffer, 0, size)
-                    copied += size
-                }
-                output.flush()
-                stream.fd.sync()
+    source.file.inputStream().buffered().use { input ->
+        val stream = writes.handle { destination.outputStream() }
+        writes.protect(stream).use { checkedOutput ->
+            // Keep the source open while allocating: Android may unlink the cached path to reclaim space.
+            checkCancellation()
+            writes.handle { stream.allocateRemoteBytes(allocator, expected) }
+            checkCancellation()
+            val output = checkedOutput.buffered()
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                checkCancellation()
+                val size = input.read(buffer)
+                if (size < 0) break
+                if (copied + size > expected) throw IOException("远程缓存文件已损坏，请重新下载。")
+                output.write(buffer, 0, size)
+                sha.update(buffer, 0, size)
+                copied += size
             }
+            output.flush()
+            checkCancellation()
+            writes.handle { stream.fd.sync() }
         }
-    } catch (failure: IOException) {
-        if (failure.isRemoteDiskFull(checkSpace)) throw IOException("可用空间不足，无法保存离线章节。", failure)
-        throw failure
     }
     if (copied != expected || sha.digest().remoteHex() != source.info.version.sha256) {
         throw IOException("远程缓存文件已损坏，请重新下载。")

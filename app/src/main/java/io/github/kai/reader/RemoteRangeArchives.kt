@@ -164,31 +164,31 @@ internal class RemoteRangeArchives(private val transport: RemoteTransport) {
         val dataStart = entry.offset + LOCAL_HEADER_SIZE
         val transferLength = entry.name.size + extraLength + entry.compressedSize
         if (transferLength > index.directoryStart - dataStart) throw invalidEntry()
-        val directory = checkNotNull(target.parentFile)
-        if (entry.expandedSize > directory.usableSpace) throw IOException("可用空间不足，无法暂存远程漫画页。")
+        val writes = RemoteWriteFailures("可用空间不足，无法暂存远程漫画页。")
 
-        return try {
-            val version = transport.archiveRange(
-                index.location, account, dataStart, transferLength, index.version, discard = { target.delete() },
-            ) { input ->
-                if (!input.readRangeBytes(entry.name.size).contentEquals(entry.name)) throw invalidEntry()
-                input.readRangeBytes(extraLength)
-                val checks = EntryChecks(entry, onProgress, context::ensureActive)
-                target.outputStream().buffered().use { output ->
-                    checks.start()
-                    when (entry.method) {
-                        ZipEntry.STORED -> checks.copyStored(input, output)
-                        ZipEntry.DEFLATED -> checks.copyDeflated(input, output)
-                        else -> error("Unexpected ZIP compression method")
-                    }
+        val version = transport.archiveRange(
+            index.location, account, dataStart, transferLength, index.version, discard = { target.delete() },
+        ) { input ->
+            if (!input.readRangeBytes(entry.name.size).contentEquals(entry.name)) throw invalidEntry()
+            input.readRangeBytes(extraLength)
+            val checks = EntryChecks(entry, onProgress, context::ensureActive)
+            val stream = writes.handle { target.outputStream() }
+            writes.protect(stream).use { checkedOutput ->
+                context.ensureActive()
+                writes.handle { stream.allocateRemoteBytes(transport.spaceAllocator, entry.expandedSize) }
+                context.ensureActive()
+                val output = checkedOutput.buffered()
+                checks.start()
+                when (entry.method) {
+                    ZipEntry.STORED -> checks.copyStored(input, output)
+                    ZipEntry.DEFLATED -> checks.copyDeflated(input, output)
+                    else -> error("Unexpected ZIP compression method")
                 }
-                checks.complete()
+                output.flush()
             }
-            RemoteFileInfo(version, checkNotNull(index.version.rangeUrlKey))
-        } catch (failure: IOException) {
-            if (failure.isRemoteDiskFull(directory)) throw IOException("可用空间不足，无法暂存远程漫画页。", failure)
-            throw failure
+            checks.complete()
         }
+        return RemoteFileInfo(version, checkNotNull(index.version.rangeUrlKey))
     }
 
     private data class IndexKey(val locationId: String, val version: RemoteVersion)

@@ -1,14 +1,19 @@
 package io.github.kai.reader
 
+import android.system.ErrnoException
+import android.system.OsConstants
 import java.io.File
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.ProtocolException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLHandshakeException
@@ -144,7 +149,10 @@ internal data class RemoteArchiveTail(
     val bytes: ByteArray,
 )
 
-internal class RemoteTransport(client: OkHttpClient = OkHttpClient()) {
+internal class RemoteTransport(
+    client: OkHttpClient = OkHttpClient(),
+    internal val spaceAllocator: RemoteSpaceAllocator = noRemoteSpaceAllocation,
+) {
     private val client = client.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
@@ -243,6 +251,7 @@ internal class RemoteTransport(client: OkHttpClient = OkHttpClient()) {
         expected: RemoteVersion?,
         onProgress: (RemoteDownloadProgress) -> Unit,
     ): RemoteFileInfo? {
+        val context = currentCoroutineContext()
         val candidate = cached?.takeIf { file ->
             expected == null || !expected.changed(file.version) && (!expected.canMatch || file.matches(expected))
         }
@@ -285,7 +294,7 @@ internal class RemoteTransport(client: OkHttpClient = OkHttpClient()) {
             val usedDate = response.request.header("If-Unmodified-Since") != null
             if (expected?.etag != null && responseVersion.etag == null && !usedMatch && !usedDate) throw RemoteContentChanged()
             val totalBytes = responseVersion.length ?: expected?.length
-            val (bytes, hash) = saveBody(body.byteStream(), target, totalBytes, onProgress)
+            val (bytes, hash) = saveBody(body.byteStream(), target, totalBytes, spaceAllocator, context::ensureActive, onProgress)
             val actual = RemoteVersion(
                 etag = responseVersion.etag ?: expected?.etag?.takeIf { usedMatch },
                 modified = responseVersion.modified ?: expected?.modified?.takeIf { usedMatch || usedDate },
@@ -577,39 +586,41 @@ private fun saveBody(
     input: InputStream,
     target: File,
     expectedBytes: Long?,
+    allocator: RemoteSpaceAllocator,
+    checkCancellation: () -> Unit,
     onProgress: (RemoteDownloadProgress) -> Unit,
 ): Pair<Long, String> {
-    val disk = checkNotNull(target.parentFile)
-    if (expectedBytes != null && expectedBytes > disk.usableSpace) throw IOException("可用空间不足，无法下载远程文件。")
+    val writes = RemoteWriteFailures("可用空间不足，无法下载远程文件。", "无法写入正在下载的远程文件。")
     val sha = MessageDigest.getInstance("SHA-256")
     var transferred = 0L
     var lastProgress = System.nanoTime()
     onProgress(RemoteDownloadProgress(0, expectedBytes))
-    try {
-        target.outputStream().buffered().use { output ->
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val count = try {
-                    input.read(buffer)
-                } catch (failure: IOException) {
-                    throw RemoteUnavailable(failure)
-                }
-                if (count < 0) break
-                transferred += count
-                if (expectedBytes != null && transferred > expectedBytes) throw ProtocolException("远程文件的长度与声明不符。")
-                sha.update(buffer, 0, count)
-                output.write(buffer, 0, count)
-                val now = System.nanoTime()
-                if (now - lastProgress >= TimeUnit.MILLISECONDS.toNanos(80)) {
-                    onProgress(RemoteDownloadProgress(transferred, expectedBytes))
-                    lastProgress = now
-                }
+    val stream = writes.handle { target.outputStream() }
+    writes.protect(stream).use { checkedOutput ->
+        checkCancellation()
+        writes.handle { stream.allocateRemoteBytes(allocator, expectedBytes) }
+        checkCancellation()
+        val output = checkedOutput.buffered()
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            checkCancellation()
+            val count = try {
+                input.read(buffer)
+            } catch (failure: IOException) {
+                throw RemoteUnavailable(failure)
+            }
+            if (count < 0) break
+            transferred += count
+            if (expectedBytes != null && transferred > expectedBytes) throw ProtocolException("远程文件的长度与声明不符。")
+            sha.update(buffer, 0, count)
+            output.write(buffer, 0, count)
+            val now = System.nanoTime()
+            if (now - lastProgress >= TimeUnit.MILLISECONDS.toNanos(80)) {
+                onProgress(RemoteDownloadProgress(transferred, expectedBytes))
+                lastProgress = now
             }
         }
-    } catch (failure: IOException) {
-        if (failure is RemoteUnavailable || failure is ProtocolException) throw failure
-        if (failure.isRemoteDiskFull(disk)) throw IOException("可用空间不足，无法下载远程文件。", failure)
-        throw IOException("无法写入正在下载的远程文件。", failure)
+        output.flush()
     }
     if (transferred == 0L || expectedBytes != null && transferred != expectedBytes) {
         throw IOException("远程文件未下载完整，请重试。")
@@ -618,5 +629,42 @@ private fun saveBody(
     return transferred to sha.digest().remoteHex()
 }
 
-internal fun IOException.isRemoteDiskFull(directory: File): Boolean =
-    directory.usableSpace == 0L || message?.contains("ENOSPC", ignoreCase = true) == true
+internal class RemoteWriteFailures(
+    private val diskFullMessage: String,
+    private val writeFailureMessage: String? = null,
+) {
+    fun <T> handle(write: () -> T): T = try {
+        write()
+    } catch (failure: IOException) {
+        if (failure.isRemoteDiskFull()) throw IOException(diskFullMessage, failure)
+        if (writeFailureMessage != null) throw IOException(writeFailureMessage, failure)
+        throw failure
+    }
+
+    fun protect(output: OutputStream): OutputStream = object : OutputStream() {
+        override fun write(value: Int) = handle { output.write(value) }
+        override fun write(buffer: ByteArray, offset: Int, length: Int) = handle { output.write(buffer, offset, length) }
+        override fun flush() = handle { output.flush() }
+        override fun close() = handle { output.close() }
+    }
+}
+
+private val remoteDiskFullCode = Regex("(^|:\\s*)(ENOSPC|EDQUOT)(?:\\s|\\(|$)", RegexOption.IGNORE_CASE)
+
+internal fun IOException.isRemoteDiskFull(): Boolean {
+    val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+    var current: Throwable? = this
+    var hasErrno = false
+    var matchedMessage = false
+    while (current != null && seen.add(current)) {
+        if (current is RemoteInsufficientSpace) return true
+        if (current is ErrnoException) {
+            hasErrno = true
+            if (current.errno == OsConstants.ENOSPC || current.errno == OsConstants.EDQUOT) return true
+        } else if (current.message?.let(remoteDiskFullCode::containsMatchIn) == true) {
+            matchedMessage = true
+        }
+        current = current.cause
+    }
+    return !hasErrno && matchedMessage
+}
