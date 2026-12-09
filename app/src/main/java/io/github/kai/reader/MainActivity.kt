@@ -113,7 +113,7 @@ class MainActivity : ComponentActivity() {
                                 ReaderScreen(
                                     chapter = chapter,
                                     window = window,
-                                    fitFullPage = isPicoHeadset,
+                                    fitFullPageWhenImmersive = isPicoHeadset,
                                     readerInFront = !showChapters && reader.error == null,
                                     images = reader.images,
                                     thumbnails = covers,

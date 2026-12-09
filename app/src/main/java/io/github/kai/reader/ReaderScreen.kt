@@ -17,7 +17,6 @@ import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.stopScroll
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -105,7 +104,7 @@ private val ControlsTravel = 8.dp
 internal fun ReaderScreen(
     chapter: LocalChapter,
     window: Window,
-    fitFullPage: Boolean,
+    fitFullPageWhenImmersive: Boolean,
     readerInFront: Boolean,
     images: LocalImages,
     thumbnails: ImageLoader,
@@ -139,6 +138,7 @@ internal fun ReaderScreen(
     val controlsReveal = remember(chapter.id) { Animatable(if (controlsVisible) 1f else 0f) }
     var retainControlsSpace by remember(chapter.id) { mutableStateOf(controlsVisible) }
     val showControlsSpace = controlsVisible || retainControlsSpace
+    val fitFullPage = fitFullPageWhenImmersive && !showControlsSpace
     LaunchedEffect(controlsReveal, controlsVisible) {
         if (controlsVisible) {
             retainControlsSpace = true
@@ -334,53 +334,42 @@ internal fun ReaderScreen(
                         }
                     }
                 }
+                if (showControlsSpace) {
+                    ChapterProgressPanel(
+                        layout = viewport.layout,
+                        current = viewport.location(),
+                        chapterId = chapter.id,
+                        indexedAt = indexedAt,
+                        thumbnails = thumbnails,
+                        decodedPage = { previews[it] },
+                        colorFilter = filter,
+                        onSeek = { progress -> viewport.seek(viewport.layout.atProgress(progress), scrollScope) },
+                        onDragging = { dragging ->
+                            progressDragging = dragging
+                            if (dragging) {
+                                hideControlsOnScroll.cancelPendingHide()
+                                if (viewport.listState.isScrollInProgress) {
+                                    scrollScope.launch { viewport.listState.stopScroll(MutatePriority.PreventUserInput) }
+                                }
+                            }
+                        },
+                        onAppearance = { editingAppearance = true },
+                        onSaveProgress = {
+                            persistAnchor()
+                            onSaveAnchor()
+                            Toast.makeText(context, "已记录当前位置", Toast.LENGTH_SHORT).show()
+                        },
+                        onChapterList = {
+                            persistAnchor()
+                            onChapterList()
+                        },
+                        enabled = controlsVisible,
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                            .readerControlsMotion(controlsReveal.asState(), ControlsTravel, controlsVisible)
+                            .fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
             }
-        }
-        if (showControlsSpace && panelViewport != null) {
-            // 部分头显的二维窗口只转发射线点击，这些按钮也能完成翻页和小步滚动。
-            Row(
-                Modifier.fillMaxWidth().readerControlsMotion(controlsReveal.asState(), ControlsTravel, controlsVisible),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-            ) {
-                val backward = controlsVisible && panelViewport.listState.canScrollBackward
-                val forward = controlsVisible && panelViewport.listState.canScrollForward
-                TextButton({ panelViewport.step(-1, true, scrollScope) }, enabled = backward) { Text("上一页") }
-                TextButton({ panelViewport.step(-1, false, scrollScope) }, enabled = backward) { Text("上移") }
-                TextButton({ panelViewport.step(1, false, scrollScope) }, enabled = forward) { Text("下移") }
-                TextButton({ panelViewport.step(1, true, scrollScope) }, enabled = forward) { Text("下一页") }
-            }
-            ChapterProgressPanel(
-                layout = panelViewport.layout,
-                current = panelViewport.location(),
-                chapterId = chapter.id,
-                indexedAt = indexedAt,
-                thumbnails = thumbnails,
-                decodedPage = { previews[it] },
-                colorFilter = filter,
-                onSeek = { progress -> panelViewport.seek(panelViewport.layout.atProgress(progress), scrollScope) },
-                onDragging = { dragging ->
-                    progressDragging = dragging
-                    if (dragging) {
-                        hideControlsOnScroll.cancelPendingHide()
-                        if (panelViewport.listState.isScrollInProgress) {
-                            scrollScope.launch { panelViewport.listState.stopScroll(MutatePriority.PreventUserInput) }
-                        }
-                    }
-                },
-                onAppearance = { editingAppearance = true },
-                onSaveProgress = {
-                    persistAnchor()
-                    onSaveAnchor()
-                    Toast.makeText(context, "已记录当前位置", Toast.LENGTH_SHORT).show()
-                },
-                onChapterList = {
-                    persistAnchor()
-                    onChapterList()
-                },
-                enabled = controlsVisible,
-                modifier = Modifier.readerControlsMotion(controlsReveal.asState(), ControlsTravel, controlsVisible)
-                    .fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-            )
         }
     }
     if (editingAppearance) {

@@ -79,21 +79,21 @@ class ReaderLayoutTest {
     }
 
     @Test
-    fun picoRestoresAnOldInteriorAnchorAndRefitsThePageWhenControlsOpen() {
+    fun picoRestoresAnOldAnchorAndExpandsTheSamePageToWindowWidthWithControls() {
         val pages = (1..3).map { ReaderPage("page-$it", "$it.png", 800, 1600) }
         val fullscreen = ReaderLayout(pages, 1922, 1082, fitFullPage = true)
-        val withControls = ReaderLayout(pages, 1922, 840, fitFullPage = true)
+        val withControls = ReaderLayout(pages, 1922, 840)
         val reopened = fullscreen.restoreViewport(null, ReadingAnchor(pages[1].id, 0.75))
 
         assertEquals(fullscreen.atStrip(1, 0), reopened)
         assertEquals(ReadingAnchor(pages[1].id, 0.0), reopened.anchor)
         val resized = withControls.restoreViewport(reopened, null)
-        assertEquals(withControls.atStrip(1, 0), resized)
-        val fitted = checkNotNull(withControls.strip(resized.stripIndex).fittedPage)
-        assertEquals(420, fitted.widthPx)
-        assertEquals(840, fitted.heightPx)
+        assertEquals(reopened.anchor, resized.anchor)
+        val strips = (0 until withControls.stripCount).map(withControls::strip).filter { it.page == pages[1] }
+        assertTrue(strips.all { it.fittedPage == null })
+        assertEquals(3844, strips.sumOf { it.heightPx })
         assertEquals(reopened, fullscreen.restoreViewport(resized, null))
-        assertEquals(withControls.atStrip(2, 0), withControls.restoreViewport(fullscreen.atProgress(1.0), null))
+        assertEquals(withControls.atProgress(1.0), withControls.restoreViewport(fullscreen.atProgress(1.0), null))
     }
 
     @Test
