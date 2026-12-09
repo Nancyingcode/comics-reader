@@ -55,6 +55,7 @@ import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.FilterQuality
@@ -242,7 +243,10 @@ internal fun ReaderScreen(
                     val layout = ReaderLayout(pages, width, height, fitFullPage)
                     val start = layout.restoreViewport(previous, position.initialAnchor)
                     val restoredAnchor = if (fitFullPage) start.anchor else previous?.anchor ?: position.initialAnchor
-                    ReaderViewport(layout, start, restoredAnchor, appliedSizes)
+                    val frames = if (fitFullPageWhenImmersive) {
+                        ReaderTransitionFrames(position.viewport?.captureFrame())
+                    } else null
+                    ReaderViewport(layout, start, restoredAnchor, appliedSizes, frames)
                 }
                 SideEffect { position.viewport = viewport }
                 // 弹窗和工具栏需要方向键导航；只有正文独占输入时才接管摇杆。
@@ -293,7 +297,7 @@ internal fun ReaderScreen(
                 }
                 LazyColumn(
                     state = viewport.listState,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier.fillMaxSize().readerTransition(viewport, filter)
                         .nestedScroll(hideControlsOnScroll)
                         .pointerInput(chapter.id) {
                             var tapStartedAtRest = false
@@ -318,6 +322,7 @@ internal fun ReaderScreen(
                             Box(Modifier.fillMaxWidth().stripFrame(strip, fitImage = false), contentAlignment = Alignment.Center) {
                                 val failure = failures[source.id]
                                 if (failure == null) CircularProgressIndicator() else {
+                                    RegisterStripFrame(viewport.frames, index, null)
                                     PageRetry(failure, onRetry = { failures.remove(source.id) }, onReload = reload)
                                 }
                             }
@@ -328,6 +333,7 @@ internal fun ReaderScreen(
                             val displayWidth = strip.fittedPage?.widthPx ?: width
                             MangaStrip(
                                 strip, displayWidth, images, previews[strip.page.id], recentStrips, filter,
+                                viewport.frames, index,
                                 enhancement, if (canEnhance) visibleRows else null,
                                 allowInference = allowInference?.value == true, onReload = reload,
                             )
@@ -343,7 +349,13 @@ internal fun ReaderScreen(
                         thumbnails = thumbnails,
                         decodedPage = { previews[it] },
                         colorFilter = filter,
-                        onSeek = { progress -> viewport.seek(viewport.layout.atProgress(progress), scrollScope) },
+                        onSeek = { progress ->
+                            val target = viewport.layout.atProgress(progress)
+                            if (target != viewport.location()) {
+                                viewport.frames?.previous = viewport.captureFrame()
+                                viewport.seek(target, scrollScope)
+                            }
+                        },
                         onDragging = { dragging ->
                             progressDragging = dragging
                             if (dragging) {
@@ -432,6 +444,7 @@ private class ReaderViewport(
     private val initialLocation: ReaderLocation,
     private val restoredAnchor: ReadingAnchor,
     val measuredPages: Map<String, ReaderPage>,
+    val frames: ReaderTransitionFrames?,
 ) {
     val listState = LazyListState(
         cacheWindow = LazyLayoutCacheWindow(0.5f, 0.25f),
@@ -442,6 +455,18 @@ private class ReaderViewport(
     private var seekRevision by mutableIntStateOf(0)
     private var movedFromStart = false
     val isMoving: Boolean get() = pendingSeek != null || listState.isScrollInProgress
+    val isSeeking: Boolean get() = pendingSeek != null
+
+    fun captureFrame(): List<PositionedStrip>? {
+        val buffer = frames ?: return null
+        buffer.previous?.let { return it }
+        return listState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+            val bitmap = buffer.loaded[item.index] ?: return@mapNotNull null
+            val strip = layout.strip(item.index)
+            val width = strip.fittedPage?.widthPx ?: layout.widthPx
+            PositionedStrip(bitmap, IntOffset((layout.widthPx - width) / 2, item.offset), IntSize(width, strip.heightPx))
+        }.takeIf { it.isNotEmpty() }
+    }
     val isAtChapterEnd: Boolean get() =
         listState.layoutInfo.visibleItemsInfo.isNotEmpty() && !listState.canScrollForward
 
@@ -560,6 +585,46 @@ private sealed interface StripImage {
     data class Ready(val bitmap: ImageBitmap) : StripImage
 }
 
+private data class PositionedStrip(val bitmap: ImageBitmap, val offset: IntOffset, val size: IntSize)
+
+private class ReaderTransitionFrames(previous: List<PositionedStrip>?) {
+    // 仅持有已组成的图块和切换前的一屏，复用解码结果，避免头显同步截屏或重复分配整屏位图。
+    val loaded = mutableStateMapOf<Int, ImageBitmap?>()
+    var previous by mutableStateOf(previous)
+}
+
+@Composable
+private fun RegisterStripFrame(frames: ReaderTransitionFrames?, index: Int, bitmap: ImageBitmap?) {
+    if (frames == null) return
+    DisposableEffect(frames, index, bitmap) {
+        frames.loaded[index] = bitmap
+        onDispose { frames.loaded.remove(index) }
+    }
+}
+
+@Composable
+private fun Modifier.readerTransition(viewport: ReaderViewport, colorFilter: ColorFilter?): Modifier {
+    val frames = viewport.frames ?: return this
+    val previous = frames.previous ?: return this
+    val background = MaterialTheme.colorScheme.surface
+    LaunchedEffect(viewport, previous) {
+        snapshotFlow {
+            val visible = viewport.listState.layoutInfo.visibleItemsInfo
+            // 解码失败也应放行，让用户看到重试入口。触摸滚动优先响应新的阅读位置。
+            !viewport.isSeeking && (viewport.listState.isScrollInProgress ||
+                (visible.isNotEmpty() && visible.all { frames.loaded.containsKey(it.index) }))
+        }.first { it }
+        frames.previous = null
+    }
+    return drawWithContent {
+        drawContent()
+        drawRect(background)
+        clipRect {
+            previous.forEach { drawImage(it.bitmap, dstOffset = it.offset, dstSize = it.size, colorFilter = colorFilter) }
+        }
+    }
+}
+
 @Composable
 private fun PagePreviewLoader(
     viewport: ReaderViewport,
@@ -596,6 +661,8 @@ private fun MangaStrip(
     preview: ImageBitmap?,
     recentStrips: LruCache<ReaderStrip, Bitmap>,
     colorFilter: ColorFilter?,
+    frames: ReaderTransitionFrames?,
+    index: Int,
     enhancement: ReaderEnhancement,
     visibleRows: IntRange?,
     allowInference: Boolean,
@@ -619,6 +686,9 @@ private fun MangaStrip(
         }
     }
 
+    if (image !is StripImage.Loading) {
+        RegisterStripFrame(frames, index, (image as? StripImage.Ready)?.bitmap)
+    }
     Box(
         modifier = Modifier.fillMaxWidth().stripFrame(strip, fitImage = image !is StripImage.Failed),
         contentAlignment = Alignment.Center,
