@@ -52,6 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.structuralEqualityPolicy
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -70,6 +71,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -100,6 +102,7 @@ import kotlinx.coroutines.sync.withPermit
 private const val PAGE_PREVIEW_WIDTH_PX = 96
 private const val RECENT_STRIP_BYTES = 16 * 1024 * 1024
 private val ControlsTravel = 8.dp
+private enum class PlaybackSheetMode { Start, Resume }
 
 @Composable
 internal fun ReaderScreen(
@@ -120,6 +123,8 @@ internal fun ReaderScreen(
     appearance: ReaderAppearance,
     appearanceError: String?,
     onUpdateAppearance: ((ReaderAppearance) -> ReaderAppearance) -> Unit,
+    playbackSpeed: ReaderPlaybackSpeed,
+    onPlaybackSpeed: (ReaderPlaybackSpeed) -> Unit,
     superResolution: ReaderSuperResolution,
 ) {
     val firstPage = chapter.pages.firstOrNull() ?: return
@@ -136,6 +141,11 @@ internal fun ReaderScreen(
     val lifecycleState by lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     var controlsVisible by rememberSaveable(chapter.id) { mutableStateOf(false) }
     var progressDragging by remember(chapter.id) { mutableStateOf(false) }
+    var playingSpeed by remember(chapter.id) { mutableStateOf<ReaderPlaybackSpeed?>(null) }
+    var lastSpeed by remember(chapter.id) { mutableStateOf<ReaderPlaybackSpeed?>(null) }
+    var playbackSheet by remember(chapter.id) { mutableStateOf<PlaybackSheetMode?>(null) }
+    val selectedSpeed = lastSpeed ?: playbackSpeed
+    var headerHeightPx by remember { mutableIntStateOf(0) }
     val controlsReveal = remember(chapter.id) { Animatable(if (controlsVisible) 1f else 0f) }
     var retainControlsSpace by remember(chapter.id) { mutableStateOf(controlsVisible) }
     val showControlsSpace = controlsVisible || retainControlsSpace
@@ -164,8 +174,16 @@ internal fun ReaderScreen(
     val enhancement = remember(chapter.id, superResolution, enhancing, superResolutionReady) {
         ReaderEnhancement(context, superResolution)
     }
+    // 逐帧滚动会在帧之间释放列表，后台推理仍须等用户暂停播放。
     val canEnhance = enhancing && superResolutionReady && !enhancement.failed && !editingAppearance &&
-        lifecycleState == Lifecycle.State.RESUMED
+        playingSpeed == null && lifecycleState == Lifecycle.State.RESUMED
+    val playbackReady = readerInFront && lifecycleState == Lifecycle.State.RESUMED && !showControlsSpace
+    LaunchedEffect(readerInFront) {
+        if (!readerInFront) {
+            playingSpeed = null
+            playbackSheet = null
+        }
+    }
     val previews = remember(chapter.id, images) { mutableStateMapOf<String, ImageBitmap>() }
     val measured = remember(chapter.pages) { mutableStateMapOf<String, ReaderPage>() }
     val failures = remember(chapter.pages) { mutableStateMapOf<String, PageReadFailure>() }
@@ -181,6 +199,7 @@ internal fun ReaderScreen(
 
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 val isReadingScroll = source == NestedScrollSource.UserInput && available.y != 0f
+                if (isReadingScroll) playingSpeed = null
                 if (isReadingScroll && controlsVisible && pendingHide?.isActive != true) {
                     // 工具栏收起会改变视口，等滚动停稳后再调整布局。
                     pendingHide = scrollScope.launch {
@@ -196,7 +215,11 @@ internal fun ReaderScreen(
     BackHandler(onBack = close)
     DisposableEffect(lifecycle, position) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) persistAnchor()
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                playingSpeed = null
+                playbackSheet = null
+                persistAnchor()
+            }
         }
         lifecycle.addObserver(observer)
         onDispose {
@@ -219,7 +242,8 @@ internal fun ReaderScreen(
             }
             ReaderHeader(
                 chapter.name, close, advanceChapter, enabled = controlsVisible,
-                modifier = Modifier.readerControlsMotion(controlsReveal.asState(), -ControlsTravel, controlsVisible),
+                modifier = Modifier.onSizeChanged { headerHeightPx = it.height }
+                    .readerControlsMotion(controlsReveal.asState(), -ControlsTravel, controlsVisible),
             )
         }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
@@ -249,11 +273,24 @@ internal fun ReaderScreen(
                     ReaderViewport(layout, start, restoredAnchor, appliedSizes, frames)
                 }
                 SideEffect { position.viewport = viewport }
+                val speed = playingSpeed
+                LaunchedEffect(viewport, speed, playbackReady) {
+                    if (speed == null || !playbackReady) return@LaunchedEffect
+                    snapshotFlow { !viewport.isMoving }.first { it }
+                    val isPlaying = {
+                        playingSpeed == speed && !controlsVisible && lifecycle.currentState == Lifecycle.State.RESUMED
+                    }
+                    viewport.play(speed, isPlaying)
+                    if (isPlaying()) {
+                        playingSpeed = null
+                        controlsVisible = true
+                    }
+                }
                 // 弹窗和工具栏需要方向键导航；只有正文独占输入时才接管摇杆。
-                val controllerEnabled = readerInFront && !controlsVisible && !editingAppearance &&
+                val controllerEnabled = readerInFront && !controlsVisible && !editingAppearance && playbackSheet == null &&
                     lifecycleState == Lifecycle.State.RESUMED && LocalWindowInfo.current.isWindowFocused
                 if (controllerEnabled) {
-                    ReaderControllerBinding(window, viewport.listState, height) { direction, turnPage ->
+                    ReaderControllerBinding(window, viewport.listState, height, onManualInput = { playingSpeed = null }) { direction, turnPage ->
                         viewport.step(direction, turnPage, scrollScope)
                     }
                 }
@@ -301,10 +338,18 @@ internal fun ReaderScreen(
                         .nestedScroll(hideControlsOnScroll)
                         .pointerInput(chapter.id) {
                             var tapStartedAtRest = false
+                            var tapStartedDuringPlayback = false
                             detectTapGestures(
-                                onPress = { tapStartedAtRest = !currentViewport.isMoving },
+                                onPress = {
+                                    tapStartedAtRest = !currentViewport.isMoving
+                                    tapStartedDuringPlayback = playingSpeed != null
+                                    if (tapStartedDuringPlayback) playingSpeed = null
+                                },
                                 onTap = {
-                                    if (tapStartedAtRest && !currentViewport.isMoving) {
+                                    if (tapStartedDuringPlayback) {
+                                        hideControlsOnScroll.cancelPendingHide()
+                                        controlsVisible = true
+                                    } else if (tapStartedAtRest && !currentViewport.isMoving) {
                                         hideControlsOnScroll.cancelPendingHide()
                                         controlsVisible = !controlsVisible
                                     }
@@ -319,8 +364,9 @@ internal fun ReaderScreen(
                         val source = chapter.pages[strip.pageNumber - 1]
                         val reload = { persistAnchor(); onReloadChapter() }
                         if (!source.hasDimensions && source.id !in appliedSizes) {
+                            val failure = failures[source.id]
+                            RegisterPlaybackStrip(viewport, index, if (failure == null) PlaybackContent.Loading else PlaybackContent.Failed)
                             Box(Modifier.fillMaxWidth().stripFrame(strip, fitImage = false), contentAlignment = Alignment.Center) {
-                                val failure = failures[source.id]
                                 if (failure == null) CircularProgressIndicator() else {
                                     RegisterStripFrame(viewport.frames, index, null)
                                     PageRetry(failure, onRetry = { failures.remove(source.id) }, onReload = reload)
@@ -333,7 +379,7 @@ internal fun ReaderScreen(
                             val displayWidth = strip.fittedPage?.widthPx ?: width
                             MangaStrip(
                                 strip, displayWidth, images, previews[strip.page.id], recentStrips, filter,
-                                viewport.frames, index,
+                                viewport, index,
                                 enhancement, if (canEnhance) visibleRows else null,
                                 allowInference = allowInference?.value == true, onReload = reload,
                             )
@@ -375,10 +421,37 @@ internal fun ReaderScreen(
                             persistAnchor()
                             onChapterList()
                         },
+                        playbackSpeed = selectedSpeed,
+                        canStartPlayback = !viewport.isAtChapterEnd && if (fitFullPageWhenImmersive) {
+                            chapter.pages.size > 1
+                        } else {
+                            viewport.layout.scrollablePx > headerHeightPx
+                        },
+                        onPlayback = {
+                            hideControlsOnScroll.cancelPendingHide()
+                            playbackSheet = PlaybackSheetMode.Start
+                        },
                         enabled = controlsVisible,
                         modifier = Modifier.align(Alignment.BottomCenter)
                             .readerControlsMotion(controlsReveal.asState(), ControlsTravel, controlsVisible)
                             .fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+                if (speed != null && playbackReady) {
+                    val loading by remember(viewport) {
+                        derivedStateOf { viewport.playbackContent() == PlaybackContent.Loading }
+                    }
+                    ReaderPlaybackControls(
+                        speed, loading,
+                        onPause = {
+                            playingSpeed = null
+                            controlsVisible = true
+                        },
+                        onSpeed = {
+                            playingSpeed = null
+                            playbackSheet = PlaybackSheetMode.Resume
+                        },
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
                     )
                 }
             }
@@ -405,6 +478,22 @@ internal fun ReaderScreen(
             onSuperResolution = { enabled -> updateAppearance { it.setSuperResolution(enabled) } },
             onToggle = { updateAppearance(ReaderAppearance::toggleOriginal) },
             onDismiss = { commit(); editingAppearance = false },
+        )
+    }
+    playbackSheet?.let { mode ->
+        ReaderPlaybackSheet(
+            selectedSpeed, resuming = mode == PlaybackSheetMode.Resume,
+            onPlay = { speed ->
+                playbackSheet = null
+                lastSpeed = speed
+                onPlaybackSpeed(speed)
+                controlsVisible = false
+                playingSpeed = speed
+            },
+            onDismiss = {
+                playbackSheet = null
+                controlsVisible = true
+            },
         )
     }
 }
@@ -454,6 +543,7 @@ private class ReaderViewport(
     private var pendingSeek by mutableStateOf<Seek?>(null)
     private var seekRevision by mutableIntStateOf(0)
     private var movedFromStart = false
+    val playbackStrips = mutableStateMapOf<Int, PlaybackContent>()
     val isMoving: Boolean get() = pendingSeek != null || listState.isScrollInProgress
     val isSeeking: Boolean get() = pendingSeek != null
 
@@ -469,6 +559,41 @@ private class ReaderViewport(
     }
     val isAtChapterEnd: Boolean get() =
         listState.layoutInfo.visibleItemsInfo.isNotEmpty() && !listState.canScrollForward
+
+    fun playbackContent(): PlaybackContent {
+        val visible = listState.layoutInfo.visibleItemsInfo
+        var loading = visible.isEmpty()
+        for (item in visible) {
+            when (playbackStrips[item.index]) {
+                PlaybackContent.Failed -> return PlaybackContent.Failed
+                PlaybackContent.Ready -> Unit
+                else -> loading = true
+            }
+        }
+        return if (loading) PlaybackContent.Loading else PlaybackContent.Ready
+    }
+
+    suspend fun play(speed: ReaderPlaybackSpeed, isPlaying: () -> Boolean) {
+        var previousFrame: Long? = null
+        while (isPlaying()) {
+            val content = playbackContent()
+            if (content == PlaybackContent.Loading) {
+                previousFrame = null
+                snapshotFlow { playbackContent() }.first { it != PlaybackContent.Loading }
+                continue
+            }
+            if (content == PlaybackContent.Failed || isAtChapterEnd) return
+            val now = withFrameNanos { it }
+            if (!isPlaying()) return
+            if (playbackContent() != PlaybackContent.Ready) continue
+            val before = previousFrame
+            previousFrame = now
+            if (before == null) continue
+            // 释放帧间的滚动锁，让手势可立即接管，也让远程图片尺寸及时更新视口。
+            val elapsedMs = (now - before).coerceAtMost(50_000_000L) / 1_000_000f
+            listState.scroll { scrollBy(layout.viewportHeightPx * elapsedMs / speed.intervalMs) }
+        }
+    }
 
     fun location(): ReaderLocation {
         pendingSeek?.let { return it.target }
@@ -603,6 +728,14 @@ private fun RegisterStripFrame(frames: ReaderTransitionFrames?, index: Int, bitm
 }
 
 @Composable
+private fun RegisterPlaybackStrip(viewport: ReaderViewport, index: Int, content: PlaybackContent) {
+    DisposableEffect(viewport, index, content) {
+        viewport.playbackStrips[index] = content
+        onDispose { viewport.playbackStrips.remove(index) }
+    }
+}
+
+@Composable
 private fun Modifier.readerTransition(viewport: ReaderViewport, colorFilter: ColorFilter?): Modifier {
     val frames = viewport.frames ?: return this
     val previous = frames.previous ?: return this
@@ -661,7 +794,7 @@ private fun MangaStrip(
     preview: ImageBitmap?,
     recentStrips: LruCache<ReaderStrip, Bitmap>,
     colorFilter: ColorFilter?,
-    frames: ReaderTransitionFrames?,
+    viewport: ReaderViewport,
     index: Int,
     enhancement: ReaderEnhancement,
     visibleRows: IntRange?,
@@ -687,8 +820,14 @@ private fun MangaStrip(
     }
 
     if (image !is StripImage.Loading) {
-        RegisterStripFrame(frames, index, (image as? StripImage.Ready)?.bitmap)
+        RegisterStripFrame(viewport.frames, index, (image as? StripImage.Ready)?.bitmap)
     }
+    val playbackContent = when (image) {
+        StripImage.Loading -> PlaybackContent.Loading
+        is StripImage.Ready -> PlaybackContent.Ready
+        is StripImage.Failed -> PlaybackContent.Failed
+    }
+    RegisterPlaybackStrip(viewport, index, playbackContent)
     Box(
         modifier = Modifier.fillMaxWidth().stripFrame(strip, fitImage = image !is StripImage.Failed),
         contentAlignment = Alignment.Center,

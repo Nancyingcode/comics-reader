@@ -3,6 +3,7 @@ package io.github.kai.reader
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.interaction.DragInteraction
@@ -11,6 +12,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,6 +46,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -78,6 +83,9 @@ internal fun ChapterProgressPanel(
     onAppearance: () -> Unit,
     onSaveProgress: () -> Unit,
     onChapterList: () -> Unit,
+    playbackSpeed: ReaderPlaybackSpeed,
+    canStartPlayback: Boolean,
+    onPlayback: () -> Unit,
     enabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -123,6 +131,21 @@ internal fun ChapterProgressPanel(
         shape = RoundedCornerShape(16.dp),
     ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+            Row(
+                Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp)
+                    .clickable(enabled = enabled && canStartPlayback, role = Role.Button, onClick = onPlayback)
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val content = if (canStartPlayback) PanelContentColor else PanelContentColor.copy(alpha = 0.38f)
+                val icon = if (canStartPlayback) ActiveTrackColor else content
+                Icon(painterResource(R.drawable.ic_reader_play), contentDescription = null, tint = icon)
+                Text("自动播放", color = content, style = MaterialTheme.typography.labelLarge)
+                Spacer(Modifier.weight(1f))
+                Text("${playbackSpeed.label}  ›", color = content, style = MaterialTheme.typography.labelLarge)
+            }
+            HorizontalDivider(color = InactiveTrackColor)
             Box(Modifier.fillMaxWidth()) {
                 Slider(
                     value = progress,

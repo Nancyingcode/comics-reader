@@ -86,6 +86,7 @@ class MainActivity : ComponentActivity() {
             val covers = remember { coverImageLoader(applicationContext, reader.images) }
             val superResolution = remember { ReaderSuperResolution(applicationContext) }
             val appearance by display.appearance.collectAsStateWithLifecycle(initialValue = ReaderAppearance())
+            val playbackSpeed by display.playbackSpeed.collectAsStateWithLifecycle(initialValue = ReaderPlaybackSpeed.Normal)
             var sourceDialog by rememberSaveable { mutableStateOf<String?>(null) }
             var clearCacheDialog by rememberSaveable { mutableStateOf(false) }
             var bookToDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -128,6 +129,8 @@ class MainActivity : ComponentActivity() {
                                     appearance = appearance,
                                     appearanceError = display.error,
                                     onUpdateAppearance = display::update,
+                                    playbackSpeed = playbackSpeed,
+                                    onPlaybackSpeed = display::setPlaybackSpeed,
                                     superResolution = superResolution,
                                 )
                                 if (showChapters) {

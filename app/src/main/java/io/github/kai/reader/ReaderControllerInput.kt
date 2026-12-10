@@ -104,12 +104,17 @@ internal fun ReaderControllerBinding(
     window: Window,
     listState: LazyListState,
     heightPx: Int,
+    onManualInput: () -> Unit,
     step: (Int, Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val currentStep by rememberUpdatedState(step)
+    val reportManualInput by rememberUpdatedState(onManualInput)
     val controller = remember(listState) {
-        ReaderControllerInput { direction, turnPage -> currentStep(direction, turnPage) }
+        ReaderControllerInput { direction, turnPage ->
+            reportManualInput()
+            currentStep(direction, turnPage)
+        }
     }
     DisposableEffect(controller, window) {
         val inputs = context.getSystemService(InputManager::class.java)
@@ -120,8 +125,11 @@ internal fun ReaderControllerBinding(
             override fun dispatchKeyEvent(event: KeyEvent): Boolean =
                 controller.key(event) || original.dispatchKeyEvent(event)
 
-            override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
-                controller.motion(event) || original.dispatchGenericMotionEvent(event)
+            override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+                if (!controller.motion(event)) return original.dispatchGenericMotionEvent(event)
+                if (controller.scrollSpeed != 0f) reportManualInput()
+                return true
+            }
 
             override fun onWindowFocusChanged(hasFocus: Boolean) {
                 if (!hasFocus) controller.reset()

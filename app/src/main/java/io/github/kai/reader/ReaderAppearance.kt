@@ -2,6 +2,7 @@ package io.github.kai.reader
 
 import android.app.Application
 import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
@@ -30,6 +31,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -44,6 +46,7 @@ private val contrastKey = floatPreferencesKey("contrast")
 private val enhancedKey = booleanPreferencesKey("enhanced")
 private val superResolutionKey = booleanPreferencesKey("super-resolution")
 private val originalOnlyKey = booleanPreferencesKey("original-only")
+private val playbackSpeedKey = stringPreferencesKey("playback-speed")
 private const val DEFAULT_ENHANCEMENT = 1.35f
 private val CONTRAST_RANGE = 0.6f..2f
 
@@ -79,6 +82,22 @@ internal class AppearanceViewModel(application: Application) : AndroidViewModel(
         if (failure !is IOException) throw failure
         error = "无法读取画质偏好。"
         emit(ReaderAppearance())
+    }
+    val playbackSpeed = store.data.map { preferences ->
+        ReaderPlaybackSpeed.entries.firstOrNull { it.name == preferences[playbackSpeedKey] } ?: ReaderPlaybackSpeed.Normal
+    }.catch { failure ->
+        if (failure !is IOException) throw failure
+        emit(ReaderPlaybackSpeed.Normal)
+    }
+
+    fun setPlaybackSpeed(speed: ReaderPlaybackSpeed) {
+        viewModelScope.launch {
+            try {
+                store.edit { it[playbackSpeedKey] = speed.name }
+            } catch (_: IOException) {
+                Toast.makeText(getApplication<Application>(), "无法记住播放倍速", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     fun update(change: (ReaderAppearance) -> ReaderAppearance) {
