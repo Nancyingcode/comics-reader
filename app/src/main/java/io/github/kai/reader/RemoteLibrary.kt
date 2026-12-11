@@ -94,7 +94,7 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
     ): RemoteOpenedChapter {
         val saved = readOn(Dispatchers.IO, { it?.close() }) { content.offlineChapter(chapter.id) }
         if (!forceOnline && saved != null && chapter.sourceVersion == saved.chapter.sourceVersion) {
-            return RemoteOpenedChapter(saved.chapter, true, saved)
+            return RemoteOpenedChapter(saved.chapterForIndex(chapter), true, saved)
         }
         try {
             val opened = openOnline(chapter, onProgress, allowCachedArchive = !forceOnline, prepareArchivePages)
@@ -103,7 +103,7 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         } catch (failure: Throwable) {
             val canUseSavedVersion = failure is RemoteUnavailable || failure is RemoteMissing
             if (!forceOnline && canUseSavedVersion && saved != null) {
-                return RemoteOpenedChapter(saved.chapter, true, saved)
+                return RemoteOpenedChapter(saved.chapterForIndex(chapter), true, saved)
             }
             saved?.close()
             throw failure
@@ -544,6 +544,23 @@ private fun ReaderPage.rangeRevision(): RemoteVersion? = RemoteVersion.decode(re
 
 private fun RemoteVersion.supportsRangeRead(): Boolean =
     rangeUrlKey != null && etag.asStrongEntityTag() != null && (length ?: 0) > 0
+
+internal fun RemoteOfflineLease.chapterForIndex(indexed: LocalChapter): LocalChapter {
+    val archiveInfo = archive ?: return chapter
+    val revision = indexed.sourceVersion ?: return chapter
+    // Range 索引和整包快照可能用不同形式记录同一版本；只有验证通过才能复用最新的名称和页序。
+    val matchesEdition = revision == chapter.sourceVersion || RemoteVersion.decode(revision)?.let(archiveInfo::matches) == true
+    if (!matchesEdition) return chapter
+    val renamed = chapter.copy(name = indexed.name)
+    if (indexed.pages.isEmpty()) return renamed
+
+    val savedPages = chapter.pages.associateBy(ReaderPage::id)
+    val pages = indexed.pages.map { page ->
+        val saved = savedPages[page.id] ?: return renamed
+        saved.copy(name = page.name)
+    }
+    return renamed.copy(pages = pages)
+}
 
 private fun ArchiveCatalog.chapterFor(chapter: LocalChapter): LocalChapter = chapters.firstOrNull { it.id == chapter.id }
     ?: throw RemoteMissing("远程压缩包内的章节已移动，请刷新这部漫画。")

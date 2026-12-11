@@ -201,7 +201,7 @@ internal class RemoteRangeIndex(
     val entries: Map<String, ZipRangeEntry>,
 ) {
     fun catalog(sourceId: String, title: String, splitByFolder: Boolean): ArchiveCatalog {
-        val raw = catalogArchive(sourceId, title, entries.keys.toList(), splitByFolder)
+        val raw = catalogArchive(sourceId, title, entries.keys.toList(), splitByFolder) { entries.getValue(it).displayPath }
         val sourceVersion = version.encode()
         fun versioned(page: ReaderPage): ReaderPage {
             val path = checkNotNull(ArchiveLocation.fromPageId(page.id)).path
@@ -218,6 +218,7 @@ internal class RemoteRangeIndex(
 
 internal data class ZipRangeEntry(
     val name: ByteArray,
+    val displayPath: String,
     val offset: Long,
     val flags: Int,
     val method: Int,
@@ -280,11 +281,7 @@ private fun parseCentralDirectory(
 ): Map<String, ZipRangeEntry> = try {
     openCentralDirectory(channel).use { archive ->
         buildMap {
-            for (entry in archive.entries.asSequence()) {
-                checkCancellation()
-                if (entry.isDirectory || entry.isUnixSymlink || !archive.canReadEntryData(entry) || !isImageFile(entry.name)) continue
-                if (containsKey(entry.name)) continue
-
+            archive.forEachArchiveImage(checkCancellation) { key, displayPath, entry ->
                 val offset = entry.localHeaderOffset
                 val compressed = entry.compressedSize
                 val expanded = entry.size
@@ -296,8 +293,8 @@ private fun parseCentralDirectory(
                 if (entry.diskNumberStart != 0L || !isStandardCompression || !isValidStoredSize ||
                     !fitsPageBudget || !fitsBeforeDirectory
                 ) throw RemoteRangeUnsupported()
-                put(entry.name, ZipRangeEntry(
-                    entry.rawName, offset, entry.rawFlag, entry.method, compressed.toInt(), expanded, entry.crc,
+                put(key, ZipRangeEntry(
+                    entry.rawName, displayPath, offset, entry.rawFlag, entry.method, compressed.toInt(), expanded, entry.crc,
                 ))
             }
         }

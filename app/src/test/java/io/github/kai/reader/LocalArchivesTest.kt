@@ -64,6 +64,58 @@ class LocalArchivesTest {
     }
 
     @Test
+    fun correctedNamesKeepTheSavedChapterAndPageAnchorWhenACoverChangesTheCommonFolder() {
+        val names = mapOf(
+            "??/??1??/b.jpg" to "作品/第1话/第2页.jpg",
+            "??/??1??/a.jpg" to "作品/第1话/第10页.jpg",
+            "????.jpg" to "封面.jpg",
+        )
+        val previous = catalogArchive(source, "作品", names.keys.toList(), true)
+        val oldChapter = previous.chapters.single { it.name == "??" }
+        val oldPage = oldChapter.pages.first()
+        val progress = LibraryProgress("book", oldChapter.id, oldPage.id, 0, 0.63, 123)
+
+        val refreshed = catalogArchive(source, "作品", names.keys.toList(), true, names::getValue)
+        val chapter = refreshed.chapters.single()
+        val pages = chapter.pages.mapIndexed { position, page ->
+            LibraryPage("book", chapter.id, page.id, position, LibraryImage(page))
+        }
+
+        assertEquals("封面.jpg", refreshed.cover?.name)
+        assertEquals("第1话", chapter.name)
+        assertEquals(progress.chapterKey, chapter.id)
+        assertEquals(listOf("第2页.jpg", "第10页.jpg"), chapter.pages.map { it.name })
+        assertEquals(oldPage.id, chapter.pages.last().id)
+        assertEquals(ReadingAnchor(oldPage.id, 0.63), resolveAnchor(pages, progress))
+    }
+
+    @Test
+    fun distinctChaptersWhoseLegacyNamesCollideKeepSeparateStableIds() {
+        val first = "??/1.jpg"
+        val second = "$first\u0000乙/1.jpg"
+        val names = mapOf(first to "甲/1.jpg", second to "乙/1.jpg")
+        val chapters = catalogArchive(source, "作品", names.keys.toList(), true, names::getValue).chapters
+        val reordered = catalogArchive(source, "作品", names.keys.reversed(), true, names::getValue).chapters
+
+        assertEquals(setOf("甲", "乙"), chapters.map { it.name }.toSet())
+        assertEquals(2, chapters.distinctBy { it.id }.size)
+        assertEquals(setOf(first, second), chapters.map { ArchiveLocation.fromPageId(it.pages.single().id)?.path }.toSet())
+        assertEquals(chapters, reordered)
+    }
+
+    @Test
+    fun correctedNamesMustHaveSafeDisplayAndLookupPaths() {
+        val names = mapOf(
+            "../1.jpg" to "第1话/1.jpg",
+            "??1??/2.jpg" to "../2.jpg",
+            "bad\u0000key.jpg" to "第1话/3.jpg",
+            "??1??/4.jpg" to "第1话/4.jpg",
+        )
+        val chapter = catalogArchive(source, "作品", names.keys.toList(), true, names::getValue).chapters.single()
+        assertEquals(listOf("4.jpg"), chapter.pages.map { it.name })
+    }
+
+    @Test
     fun ignoresUnsafePathsAndUsesFirstDuplicatePage() {
         val catalog = catalogArchive(
             source, "单册", listOf("../1.png", "/2.png", "C:\\3.png", "内页\\10.png", "内页/10.png"),

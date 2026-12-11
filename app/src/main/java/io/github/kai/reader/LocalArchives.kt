@@ -17,6 +17,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.ClosedChannelException
 import java.nio.channels.NonWritableChannelException
 import java.nio.channels.SeekableByteChannel
+import java.nio.charset.CharacterCodingException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
@@ -25,6 +26,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.CRC32
+import org.apache.commons.compress.archivers.zip.UnicodePathExtraField
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
 import org.apache.commons.compress.archivers.zip.ZipFile
 
@@ -37,11 +39,11 @@ internal class LocalArchives(private val resolver: ContentResolver, cacheDir: Fi
 
     fun catalog(uri: Uri, title: String, splitByFolder: Boolean, signal: CancellationSignal): ArchiveCatalog =
         useZip(uri, signal, refreshSource = true) { zip ->
-            zip.catalog(uri.toString(), title, splitByFolder, signal)
+            zip.catalog(uri.toString(), title, splitByFolder, signal::throwIfCanceled)
         }
 
     fun catalogFile(file: File, source: String, title: String, splitByFolder: Boolean, signal: CancellationSignal): ArchiveCatalog =
-        useFileZip(file, signal) { zip -> zip.catalog(source, title, splitByFolder, signal) }
+        useFileZip(file, signal) { zip -> zip.catalog(source, title, splitByFolder, signal::throwIfCanceled) }
 
     fun prepare(uri: Uri, pages: List<ReaderPage>, signal: CancellationSignal): List<ReaderPage> =
         useZip(uri, signal) { zip -> preparePages(zip, pages, signal) }
@@ -274,14 +276,10 @@ private fun <T> useFileZip(file: File, signal: CancellationSignal, read: (ZipFil
     }
 }
 
-private fun ZipFile.catalog(source: String, title: String, splitByFolder: Boolean, signal: CancellationSignal): ArchiveCatalog {
-    val pictureEntries = buildList {
-        for (entry in entries.asSequence()) {
-            signal.throwIfCanceled()
-            if (isReadableFile(entry)) add(entry.name)
-        }
-    }
-    return catalogArchive(source, title, pictureEntries, splitByFolder)
+internal fun ZipFile.catalog(source: String, title: String, splitByFolder: Boolean, checkCancellation: () -> Unit): ArchiveCatalog {
+    val paths = mutableMapOf<String, String>()
+    forEachArchiveImage(checkCancellation) { key, displayPath, _ -> paths[key] = displayPath }
+    return catalogArchive(source, title, paths.keys.toList(), splitByFolder, paths::getValue)
 }
 
 internal fun validateDownloadedArchive(file: File, signal: CancellationSignal) = useFileZip(file, signal) { zip ->
@@ -303,9 +301,51 @@ internal fun openCentralDirectory(channel: SeekableByteChannel): ZipFile = ZipFi
 private fun ZipFile.isReadableFile(entry: ZipArchiveEntry): Boolean =
     !entry.isDirectory && !entry.isUnixSymlink && canReadEntryData(entry)
 
-private fun ZipFile.pageEntry(location: ArchiveLocation, page: ReaderPage): ZipArchiveEntry {
-    val entry = getEntries(location.path).firstOrNull(::isReadableFile)
-        ?: throw IOException("压缩包中的“${page.name}”已移动或不可读取，请重新导入")
+internal fun ZipArchiveEntry.displayPath(): String {
+    // Commons Compress 只读中央目录时不会应用 Unicode Path。Range 索引不能为每一页另取本地文件头。
+    if (generalPurposeBit.usesUTF8ForNames()) return name
+    val field = getExtraField(UnicodePathExtraField.UPATH_ID) as? UnicodePathExtraField ?: return name
+    if (CRC32().apply { update(rawName) }.value != field.nameCRC32) return name
+    return try {
+        field.unicodeName.decodeToString(throwOnInvalidSequence = true).ifEmpty { name }
+    } catch (_: CharacterCodingException) {
+        name
+    }
+}
+
+private fun ZipFile.imagePath(entry: ZipArchiveEntry): String? {
+    if (!isReadableFile(entry) || '\u0000' in entry.name) return null
+    return entry.displayPath().takeIf { '\u0000' !in it && isImageFile(it) }
+}
+
+internal fun ZipFile.forEachArchiveImage(
+    checkCancellation: () -> Unit,
+    visit: (key: String, displayPath: String, entry: ZipArchiveEntry) -> Unit,
+) {
+    val ambiguousNames = mutableMapOf<String, Boolean>()
+    val indexed = mutableSetOf<String>()
+    for (entry in entries.asSequence()) {
+        checkCancellation()
+        val path = imagePath(entry) ?: continue
+        // 旧书签按旧解码名定位。仅在它对应多个真实路径时消歧，避免 ZIP 重排后读到另一页。
+        val ambiguous = ambiguousNames.getOrPut(entry.name) {
+            getEntries(entry.name).any { other ->
+                checkCancellation()
+                other !== entry && imagePath(other)?.let { it != path } == true
+            }
+        }
+        val key = if (ambiguous) "${entry.name}\u0000$path" else entry.name
+        if (indexed.add(key)) visit(key, path, entry)
+    }
+}
+
+internal fun ZipFile.pageEntry(location: ArchiveLocation, page: ReaderPage): ZipArchiveEntry {
+    val key = location.path.split('\u0000', limit = 2)
+    val requiredPath = key.getOrNull(1)
+    val entry = getEntries(key.first()).firstOrNull { candidate ->
+        val path = imagePath(candidate)
+        path != null && (requiredPath == null || path == requiredPath)
+    } ?: throw IOException("压缩包中的“${page.name}”已移动或不可读取，请重新导入")
     val expectedVersion = page.archiveVersion
     if (expectedVersion != null && entry.imageVersion() != expectedVersion) {
         throw IOException("压缩包中的“${page.name}”已更改，请重新打开章节")
