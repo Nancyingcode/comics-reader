@@ -367,10 +367,15 @@ internal fun LibraryBookGrid(
                     ),
                 ) {
                     BookCover(book, covers, Modifier.fillMaxWidth().aspectRatio(0.69f), ContentScale.Crop)
-                    Text(
-                        book.name, Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                        style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (book.isWebDav) {
+                            Icon(painterResource(R.drawable.ic_dav_cloud), "WebDAV", Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.primary)
+                        }
+                        Text(book.name, style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }

@@ -2,12 +2,89 @@ package io.github.kai.reader
 
 import java.io.Closeable
 import java.io.File
+import java.io.IOException
+import kotlinx.coroutines.runBlocking
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RemoteLibraryIndexTest {
+    @Test
+    fun `a folder of images uses the explicit cover and keeps it out of the page count`() = runBlocking {
+        val root = RemoteLocation("https://example.com/manga/".toHttpUrl(), "account")
+        val first = davEntry(root, "01.jpg")
+        val second = davEntry(root, "02.png")
+        val cover = davEntry(root, "cover.jpg")
+        val book = indexDavDirectory(root, "Manga", { listOf(first, second, cover) }) {
+            error("A manga with root pages does not open an archive")
+        }
+
+        assertEquals(cover.location.id, book.cover.id)
+        assertEquals(listOf(first.location.id, second.location.id), book.chapters.single().pages.map { it.id })
+    }
+
+    @Test
+    fun `import indexes the first readable chapter and leaves later directories lazy`() = runBlocking {
+        val root = RemoteLocation("https://example.com/manga/".toHttpUrl(), "account")
+        val empty = davEntry(root, "00/", isDirectory = true)
+        val first = davEntry(root, "01/", isDirectory = true)
+        val second = davEntry(root, "02/", isDirectory = true)
+        val page = davEntry(first.location, "001.webp")
+        val lists = mutableListOf<RemoteLocation>()
+        val book = indexDavDirectory(root, "Manga", { folder ->
+            lists += folder
+            when (folder) {
+                root -> listOf(empty, first, second)
+                empty.location -> emptyList()
+                first.location -> listOf(page)
+                else -> error("Later chapters should be listed on demand")
+            }
+        }) { error("No archive chapters") }
+
+        assertEquals(listOf(root, empty.location, first.location), lists)
+        assertEquals(listOf(first.location.id, second.location.id), book.chapters.map { it.id })
+        assertEquals(page.location.id, book.chapters.first().pages.single().id)
+        assertEquals(page.location.id, book.cover.id)
+        assertTrue(book.chapters.last().pages.isEmpty())
+    }
+
+    @Test
+    fun `chapter archives in a folder supply a cover and page index on import`() = runBlocking {
+        val root = RemoteLocation("https://example.com/manga/".toHttpUrl(), "account")
+        val first = davEntry(root, "01.cbz")
+        val second = davEntry(root, "02.zip")
+        val chapterId = ArchiveLocation(first.location.id, "").chapterId()
+        val page = ReaderPage(ArchiveLocation(first.location.id, "1.jpg").pageId(), "1.jpg", 0, 0)
+        val cover = ReaderPage(ArchiveLocation(first.location.id, "cover.jpg").pageId(), "cover.jpg", 0, 0)
+        val book = indexDavDirectory(root, "Manga", { listOf(first, second) }) {
+            assertEquals(first, it)
+            ArchiveCatalog(cover, listOf(LocalChapter(chapterId, "01", listOf(page))))
+        }
+
+        assertEquals(cover, book.cover)
+        assertEquals(chapterId, book.chapters.first().id)
+        assertEquals(listOf(page), book.chapters.first().pages)
+        assertEquals(ArchiveLocation(second.location.id, "").chapterId(), book.chapters.last().id)
+        assertTrue(book.chapters.last().pages.isEmpty())
+    }
+
+    @Test
+    fun `a directory with only empty chapter folders cannot be imported as a blank manga`() {
+        val root = RemoteLocation("https://example.com/manga/".toHttpUrl(), "account")
+        val empty = davEntry(root, "00/", isDirectory = true)
+
+        assertThrows(IOException::class.java) {
+            runBlocking {
+                indexDavDirectory(root, "Manga", { if (it == root) listOf(empty) else emptyList() }) {
+                    error("No archive chapters")
+                }
+            }
+        }
+    }
+
     @Test
     fun `a remote chapter keeps its counted pages only for the discovered version`() {
         val chapter = LibraryChapter("book", "chapter", "chapter", "Chapter", 0, 42, "edition-a")
@@ -66,4 +143,7 @@ class RemoteLibraryIndexTest {
 
         assertEquals(page, LibraryImage(page).readerPage())
     }
+
+    private fun davEntry(parent: RemoteLocation, name: String, isDirectory: Boolean = false): RemoteDavEntry =
+        RemoteDavEntry(parent.copy(url = checkNotNull(parent.url.resolve(name))), name.trimEnd('/'), isDirectory)
 }

@@ -1,5 +1,6 @@
 package io.github.kai.reader
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,19 +10,27 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,10 +41,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil3.ImageLoader
 import java.util.Locale
 
 @Composable
@@ -141,6 +154,7 @@ private fun SavedWebDavConnections(
 @Composable
 internal fun WebDavScreen(
     browser: WebDavBrowser,
+    covers: ImageLoader,
     onBack: () -> Unit,
     onClose: () -> Unit,
     onBrowse: (RemoteDavEntry) -> Unit,
@@ -148,34 +162,115 @@ internal fun WebDavScreen(
     onRetry: () -> Unit,
 ) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        Column(Modifier.widthIn(max = 840.dp).fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                TextButton(onClick = onClose) { Text("返回") }
-                if (browser.canGoBack) TextButton(onClick = onBack) { Text("上一级") }
+        Column(Modifier.widthIn(max = 840.dp).fillMaxSize().padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = if (browser.canGoBack) onBack else onClose, enabled = !browser.loading || !browser.canGoBack) {
+                    Icon(painterResource(R.drawable.ic_library_back), if (browser.canGoBack) "上一级" else "返回")
+                }
+                Text("WebDAV 书库", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall)
+                if (browser.canGoBack) TextButton(onClick = onClose) { Text("关闭") }
             }
-            Text("WebDAV 书库", style = MaterialTheme.typography.headlineMedium)
-            Text(browser.path, style = MaterialTheme.typography.bodyMedium)
-            if (browser.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            val error = browser.error
-            if (error != null) {
-                Text(error, color = MaterialTheme.colorScheme.error)
-                TextButton(onClick = onRetry) { Text("重试") }
-            } else if (!browser.loading) {
-                Button(onClick = { onImport(null) }) { Text("导入此目录") }
-                LazyColumn {
-                    items(browser.entries, key = { it.location.toString() }) { entry ->
-                        val selectable = entry.isDirectory || entry.isArchive
-                        Row(Modifier.fillMaxWidth().clickable(enabled = selectable) {
-                            if (entry.isDirectory) onBrowse(entry) else onImport(entry)
-                        }.padding(vertical = 14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(entry.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-                            if (selectable) Text(if (entry.isDirectory) "进入目录" else "导入压缩包",
-                                color = MaterialTheme.colorScheme.primary)
+            if (browser.server != null) {
+                Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(10.dp)) {
+                    Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(painterResource(R.drawable.ic_dav_server), null, tint = MaterialTheme.colorScheme.primary)
+                        Text(browser.server, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (!browser.loading && browser.error == null) {
+                            Box(Modifier.size(8.dp).background(Color(0xFF277448), CircleShape))
+                            Text("已连接", style = MaterialTheme.typography.labelMedium)
                         }
-                        HorizontalDivider()
                     }
                 }
             }
+            val crumb = browser.path.trim('/').takeIf(String::isNotEmpty)?.replace("/", "  ›  ")
+            Text(crumb?.let { "根目录  ›  $it" } ?: "根目录",
+                Modifier.padding(vertical = 4.dp), style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            when {
+                browser.loading -> {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (browser.server == null) Text("正在连接…", style = MaterialTheme.typography.bodyMedium)
+                }
+                browser.error != null -> {
+                    Text(browser.error, color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = onRetry) { Text("重试") }
+                }
+                else -> WebDavContents(browser, covers, onBrowse, onImport, Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun WebDavContents(
+    browser: WebDavBrowser,
+    covers: ImageLoader,
+    onBrowse: (RemoteDavEntry) -> Unit,
+    onImport: (RemoteDavEntry?) -> Unit,
+    modifier: Modifier,
+) {
+    val entries = browser.entries
+    val foldersAndArchives = remember(entries) { entries.filter { it.isDirectory || it.isArchive }.sortedBy { !it.isDirectory } }
+    val imageCount = remember(entries) { entries.count { it.isImage && !isCoverImage(it.location.displayName) } }
+    Column(modifier) {
+        LazyColumn(Modifier.weight(1f)) {
+            if (imageCount > 0) {
+                item {
+                    val cover = remember(entries) { entries.davCover() }
+                    Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        if (cover != null) {
+                            CoverThumbnail(cover, 0, covers, Modifier.size(66.dp, 92.dp), "当前目录封面",
+                                ContentScale.Crop, R.drawable.ic_dav_folder)
+                        }
+                        Column {
+                            Text("当前目录", style = MaterialTheme.typography.titleMedium)
+                            Text("$imageCount 张漫画页", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
+            items(foldersAndArchives, key = { it.location.id }) { entry ->
+                WebDavEntryRow(entry, covers, onBrowse, onImport)
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
+            if (imageCount == 0 && foldersAndArchives.isEmpty()) {
+                item { Text("此目录没有可导入的漫画", Modifier.padding(vertical = 16.dp)) }
+            }
+        }
+        Button(onClick = { onImport(null) }, enabled = imageCount > 0 || foldersAndArchives.isNotEmpty(),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+            Text("导入此目录")
+        }
+    }
+}
+
+@Composable
+private fun WebDavEntryRow(
+    entry: RemoteDavEntry,
+    covers: ImageLoader,
+    onBrowse: (RemoteDavEntry) -> Unit,
+    onImport: (RemoteDavEntry) -> Unit,
+) {
+    val face = if (entry.isDirectory) Modifier.size(46.dp, 56.dp) else Modifier.size(66.dp, 92.dp)
+    val openFolder = if (entry.isDirectory) Modifier.clickable(onClickLabel = "进入目录") { onBrowse(entry) } else Modifier
+    Row(Modifier.fillMaxWidth().then(openFolder).padding(vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+        WebDavEntryCover(entry, covers, face)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(entry.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (!entry.isDirectory) {
+                val format = entry.location.displayName.substringAfterLast('.').uppercase(Locale.ROOT)
+                Text("$format 压缩包", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        if (entry.isDirectory) {
+            Icon(painterResource(R.drawable.ic_dav_next), null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            OutlinedButton(onClick = { onImport(entry) }) { Text("导入") }
         }
     }
 }

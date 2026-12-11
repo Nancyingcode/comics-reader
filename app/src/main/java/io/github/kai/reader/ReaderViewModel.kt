@@ -21,6 +21,7 @@ internal data class LibraryOperation(val label: String, val progress: RemoteDown
 
 internal data class WebDavBrowser(
     val path: String,
+    val server: String? = null,
     val entries: List<RemoteDavEntry> = emptyList(),
     val canGoBack: Boolean = false,
     val loading: Boolean = false,
@@ -36,7 +37,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private var retryRequest by mutableStateOf<NavigationRequest?>(null)
     private var webDavJob: Job? = null
     private var webDavTrail = emptyList<RemoteLocation>()
-    private var retryWebDavRequest: (suspend () -> List<RemoteLocation>)? = null
+    private var retryWebDavRequest: (() -> Unit)? = null
     private var saveJob: Job? = null
     private var pendingAnchor: ReadingAnchor? = null
     private var nextSessionId = 0L
@@ -128,46 +129,52 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     internal fun reconnectWebDav(location: RemoteLocation) {
-        openWebDav(location.displayPath) { location }
+        openWebDav(location.displayPath) { WebDavDirectory(location, library.remote.listWebDav(location)) }
     }
 
-    private fun openWebDav(path: String, resolveRoot: suspend () -> RemoteLocation) {
+    private fun openWebDav(path: String, readRoot: suspend () -> WebDavDirectory) {
         webDavTrail = emptyList()
-        loadWebDav(WebDavBrowser(path)) { listOf(resolveRoot()) }
+        loadWebDav(WebDavBrowser(path), emptyList(), readRoot)
     }
 
     internal fun browseWebDav(entry: RemoteDavEntry) {
         val browser = webDavBrowser ?: return
         if (!entry.isDirectory || browser.loading) return
-        val trail = webDavTrail + entry.location
-        loadWebDav(browser) { trail }
+        browseWebDavDirectory(browser, webDavTrail, entry.location)
     }
 
     internal fun webDavBack() {
         val browser = webDavBrowser ?: return
         if (!browser.canGoBack || browser.loading) return
         val parentTrail = webDavTrail.dropLast(1)
-        loadWebDav(browser) { parentTrail }
+        browseWebDavDirectory(browser, parentTrail.dropLast(1), parentTrail.last())
     }
 
-    private fun loadWebDav(previous: WebDavBrowser, getTrail: suspend () -> List<RemoteLocation>) {
+    private fun browseWebDavDirectory(browser: WebDavBrowser, ancestors: List<RemoteLocation>, folder: RemoteLocation) {
+        loadWebDav(browser, ancestors) { WebDavDirectory(folder, library.remote.listWebDav(folder)) }
+    }
+
+    private fun loadWebDav(
+        previous: WebDavBrowser,
+        ancestors: List<RemoteLocation>,
+        readDirectory: suspend () -> WebDavDirectory,
+    ) {
         webDavJob?.cancel()
         retryWebDavRequest = null
         webDavBrowser = previous.copy(loading = true, error = null)
         webDavJob = viewModelScope.launch {
             try {
-                val trail = getTrail()
-                val folder = trail.last()
-                val entries = library.remote.listWebDav(folder).filter { it.isDirectory || it.isArchive }
+                val (folder, entries) = readDirectory()
                 ensureActive()
-                webDavTrail = trail
-                webDavBrowser = WebDavBrowser(folder.displayPath, entries, canGoBack = trail.size > 1)
+                webDavTrail = ancestors + folder
+                webDavBrowser = WebDavBrowser(folder.displayPath, folder.url.host, entries, canGoBack = ancestors.isNotEmpty())
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 ensureActive()
-                retryWebDavRequest = getTrail
-                webDavBrowser = previous.copy(loading = false, error = libraryErrorMessage(failure))
+                val failed = previous.copy(loading = false, error = libraryErrorMessage(failure))
+                retryWebDavRequest = { loadWebDav(failed, ancestors, readDirectory) }
+                webDavBrowser = failed
             }
         }
     }
@@ -399,7 +406,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         val browser = webDavBrowser
         val browseAgain = retryWebDavRequest
         if (browser?.error != null && browseAgain != null) {
-            loadWebDav(browser, browseAgain)
+            browseAgain()
             return
         }
         retryRequest?.let(::runNavigation)

@@ -24,6 +24,8 @@ internal class RemoteOpenedChapter(
     }
 }
 
+internal data class WebDavDirectory(val location: RemoteLocation, val entries: List<RemoteDavEntry>)
+
 internal class RemoteLibrary(context: Context, private val archives: LocalArchives) {
     private val space = AndroidRemoteSpaceAllocator(
         checkNotNull(context.getSystemService(StorageManager::class.java)), context.filesDir,
@@ -45,18 +47,21 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         accounts.savedConnections()
     }
 
-    suspend fun connectWebDav(server: String, rootPath: String, username: String, password: String): RemoteLocation {
+    suspend fun connectWebDav(server: String, rootPath: String, username: String, password: String): WebDavDirectory {
         val root = webDavRoot(server, rootPath)
         val name = username.trim()
         if (name.contains(':') || name.any(Char::isISOControl) || name.length > 1024 || password.length > 4096) {
             throw IOException("WebDAV 用户名或密码格式无效。")
         }
         val account = RemoteAccount(root, name, password)
-        client.list(RemoteLocation(root), account)
-        return readOn(Dispatchers.IO) { signal ->
+        val entries = client.list(RemoteLocation(root), account)
+        val location = readOn(Dispatchers.IO) { signal ->
             signal.throwIfCanceled()
             accounts.put(account)
         }
+        return WebDavDirectory(location, entries.map { entry ->
+            entry.copy(location = entry.location.copy(accountId = location.accountId))
+        })
     }
 
     suspend fun listWebDav(folder: RemoteLocation): List<RemoteDavEntry> {
@@ -65,13 +70,13 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
     }
 
     suspend fun indexWebDav(entry: RemoteDavEntry, onProgress: (RemoteDownloadProgress) -> Unit = {}): IndexedBook {
-        if (entry.isDirectory) return indexDavFolder(entry.location, entry.name)
+        if (entry.isDirectory) return indexDavFolder(entry.location, entry.name, onProgress)
         if (!entry.isArchive) throw IOException("请选择漫画目录或 CBZ / ZIP 压缩包。")
         return indexArchive(entry.location, entry.name.archiveTitle(), entry.version, onProgress)
     }
 
     suspend fun indexWebDavFolder(folder: RemoteLocation, onProgress: (RemoteDownloadProgress) -> Unit = {}): IndexedBook =
-        indexDavFolder(folder, folder.displayName)
+        indexDavFolder(folder, folder.displayName, onProgress)
 
     suspend fun importDirect(url: String, onProgress: (RemoteDownloadProgress) -> Unit = {}): IndexedBook {
         val location = RemoteLocation(parseRemoteUrl(url))
@@ -80,7 +85,7 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
 
     suspend fun refreshIndex(sourceUri: String, isArchive: Boolean, onProgress: (RemoteDownloadProgress) -> Unit = {}): IndexedBook {
         val location = RemoteLocation.fromId(sourceUri) ?: throw IOException("远程来源地址已失效，请重新添加。")
-        if (!isArchive) return indexDavFolder(location, location.displayName)
+        if (!isArchive) return indexDavFolder(location, location.displayName, onProgress)
         val entry = if (location.isWebDav) archiveEntry(location) else null
         val title = (entry?.name ?: location.displayName).archiveTitle()
         return indexArchive(location, title, entry?.version, onProgress)
@@ -168,7 +173,12 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
     }
 
     suspend fun <T> withCoverFile(page: ReaderPage, read: suspend (ReaderPage) -> T): T {
-        if (isRemoteCoverPlaceholder(page.id)) throw IOException("此漫画尚未加载封面。")
+        if (isRemoteCoverPlaceholder(page.id)) {
+            // 已入库的目录可能只保存了旧占位符，浏览时也可按需找到封面。
+            val folder = RemoteLocation.fromId(page.id.removePrefix(REMOTE_COVER_PREFIX))
+            val cover = folder?.let { previewDavFolderCover(it) } ?: throw IOException("此漫画暂无封面。")
+            return withCoverFile(cover, read)
+        }
         if (page.remoteFile != null) return read(page)
         val archive = ArchiveLocation.fromPageId(page.id)?.let { RemoteLocation.fromId(it.sourceUri) }
         val image = RemoteLocation.fromId(page.id)
@@ -191,6 +201,38 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         val revision = page.rangeRevision()
         if (revision != null) return withExtractedArchivePage(page, revision, {}, read)
         throw IOException("压缩包尚未下载，封面暂不可用。")
+    }
+
+    suspend fun previewWebDavCover(entry: RemoteDavEntry): ReaderPage? = when {
+        entry.isDirectory -> previewDavFolderCover(entry.location)
+        entry.isArchive -> previewDavArchiveCover(entry, split = true)
+        else -> null
+    }
+
+    private suspend fun previewDavFolderCover(location: RemoteLocation): ReaderPage? {
+        val entries = listWebDav(location)
+        entries.davCover()?.let { return it }
+        // 浏览可见条目时只探测首个子章节，避免扫描整个分类目录。
+        val firstChapter = entries.firstOrNull { it.isDirectory || it.isArchive } ?: return null
+        return if (firstChapter.isDirectory) listWebDav(firstChapter.location).davCover()
+        else previewDavArchiveCover(firstChapter, split = false)
+    }
+
+    private suspend fun previewDavArchiveCover(entry: RemoteDavEntry, split: Boolean): ReaderPage? {
+        val catalog = rangeCatalog(entry.location, entry.name.archiveTitle(), split) ?: run {
+            // 浏览书库只读取可分段访问的封面或已有缓存，不为缩略图下载整个压缩包。
+            val cached = readOn(Dispatchers.IO, { it?.close() }) {
+                val expected = entry.version?.takeIf(RemoteVersion::canMatch)
+                content.cached(RemoteFileKind.ARCHIVE, entry.location, expected)?.let { archive ->
+                    if (entry.version?.changed(archive.info.version) == true) {
+                        archive.close()
+                        null
+                    } else archive
+                }
+            } ?: return null
+            cached.use { indexedArchive(it, entry.location, entry.name.archiveTitle(), entry.version, split) }
+        }
+        return catalog.cover ?: catalog.chapters.firstOrNull()?.pages?.firstOrNull()
     }
 
     suspend fun canPreviewChapter(chapterId: String, sourceVersion: String?): Boolean {
@@ -282,31 +324,12 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         }
     }
 
-    private suspend fun indexDavFolder(location: RemoteLocation, title: String): IndexedBook {
-        val entries = listWebDav(location)
-        val direct = scatterChapter(location, title, entries)
-        val chapters = if (direct.pages.isNotEmpty()) listOf(direct) else buildList {
-            for (entry in entries) {
-                if (entry.isDirectory) {
-                    add(LocalChapter(entry.location.id, entry.name, emptyList()))
-                } else if (entry.isArchive) {
-                    val id = ArchiveLocation(entry.location.id, "").chapterId()
-                    val version = entry.version?.takeIf(RemoteVersion::hasValidator)?.encode()
-                    add(LocalChapter(id, entry.name.archiveTitle(), emptyList(), version))
-                }
-            }
-        }
-        if (chapters.isEmpty()) throw IOException("此目录没有可阅读的漫画图片或压缩包。")
-        val cover = entries.firstOrNull { it.isImage && isCoverImage(it.location.displayName) }?.readerPage()
-            ?: chapters.firstNotNullOfOrNull { it.pages.firstOrNull() }
-            ?: ReaderPage("$REMOTE_COVER_PREFIX${location.id}", title, 0, 0)
-        return IndexedBook(location.id, title, location.id, false, cover, chapters)
-    }
-
-    private fun scatterChapter(location: RemoteLocation, title: String, entries: List<RemoteDavEntry>): LocalChapter {
-        val pages = entries.filter { it.isImage && !isCoverImage(it.location.displayName) }.map { it.readerPage() }
-        val version = remoteDigest(pages.joinToString("\n") { "${it.id}\t${it.remoteVersion.orEmpty()}" })
-        return LocalChapter(location.id, title, pages, version)
+    private suspend fun indexDavFolder(
+        location: RemoteLocation,
+        title: String,
+        onProgress: (RemoteDownloadProgress) -> Unit,
+    ): IndexedBook = indexDavDirectory(location, title, ::listWebDav) { entry ->
+        indexArchiveCatalog(entry.location, entry.name.archiveTitle(), entry.version, split = false, onProgress)
     }
 
     private suspend fun indexArchive(
@@ -314,16 +337,33 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
         title: String,
         expected: RemoteVersion?,
         onProgress: (RemoteDownloadProgress) -> Unit,
-    ): IndexedBook {
-        val ranged = rangeCatalog(location, title, split = true)
-        if (ranged != null) return ranged.toRemoteBook(location, title)
+    ): IndexedBook = indexArchiveCatalog(location, title, expected, split = true, onProgress).toRemoteBook(location, title)
+
+    private suspend fun indexArchiveCatalog(
+        location: RemoteLocation,
+        title: String,
+        expected: RemoteVersion?,
+        split: Boolean,
+        onProgress: (RemoteDownloadProgress) -> Unit,
+    ): ArchiveCatalog {
+        rangeCatalog(location, title, split)?.let { return it }
         return fetch(RemoteFileKind.ARCHIVE, location, expected, onProgress).use { archive ->
-            val catalog = archiveCatalog(archive, location, title, split = true)
-            catalog.copy(
-                cover = catalog.cover?.copy(remoteVersion = archive.info.version.encode()),
-                chapters = catalog.chapters.map { it.withArchive(archive, location, expected, attachFile = false) },
-            ).toRemoteBook(location, title)
+            indexedArchive(archive, location, title, expected, split)
         }
+    }
+
+    private suspend fun indexedArchive(
+        archive: RemoteFileLease,
+        location: RemoteLocation,
+        title: String,
+        expected: RemoteVersion?,
+        split: Boolean,
+    ): ArchiveCatalog {
+        val catalog = archiveCatalog(archive, location, title, split)
+        return catalog.copy(
+            cover = catalog.cover?.copy(remoteVersion = archive.info.version.encode()),
+            chapters = catalog.chapters.map { it.withArchive(archive, location, expected, attachFile = false) },
+        )
     }
 
     private fun ArchiveCatalog.toRemoteBook(location: RemoteLocation, title: String): IndexedBook {
@@ -535,6 +575,63 @@ internal class RemoteLibrary(context: Context, private val archives: LocalArchiv
 private const val REMOTE_COVER_PREFIX = "kai-remote-cover:"
 
 internal fun isRemoteCoverPlaceholder(pageId: String): Boolean = pageId.startsWith(REMOTE_COVER_PREFIX)
+
+internal suspend fun indexDavDirectory(
+    location: RemoteLocation,
+    title: String,
+    list: suspend (RemoteLocation) -> List<RemoteDavEntry>,
+    readArchive: suspend (RemoteDavEntry) -> ArchiveCatalog,
+): IndexedBook {
+    val entries = list(location)
+    val direct = scatterChapter(location, title, entries)
+    if (direct.pages.isNotEmpty()) {
+        return IndexedBook(location.id, title, location.id, false, entries.davCover() ?: direct.pages.first(), listOf(direct))
+    }
+
+    var chapterCover: ReaderPage? = null
+    val chapters = buildList {
+        for (entry in entries) {
+            val chapter = when {
+                entry.isDirectory -> LocalChapter(entry.location.id, entry.name, emptyList())
+                entry.isArchive -> {
+                    val id = ArchiveLocation(entry.location.id, "").chapterId()
+                    val version = entry.version?.takeIf(RemoteVersion::hasValidator)?.encode()
+                    LocalChapter(id, entry.name.archiveTitle(), emptyList(), version)
+                }
+                else -> continue
+            }
+            // 首次打开详情需要首章的页表，后续章节仍按需加载。
+            if (isNotEmpty()) {
+                add(chapter)
+            } else if (entry.isDirectory) {
+                val images = list(entry.location)
+                val indexed = scatterChapter(entry.location, entry.name, images)
+                if (indexed.pages.isEmpty()) continue
+                chapterCover = images.davCover()
+                add(indexed)
+            } else {
+                val catalog = readArchive(entry)
+                val indexed = catalog.chapters.firstOrNull() ?: continue
+                chapterCover = catalog.cover
+                add(indexed)
+            }
+        }
+    }
+    val firstPage = chapters.firstOrNull()?.pages?.firstOrNull()
+        ?: throw IOException("此目录没有可阅读的漫画图片或压缩包。")
+    return IndexedBook(location.id, title, location.id, false, entries.davCover() ?: chapterCover ?: firstPage, chapters)
+}
+
+internal fun List<RemoteDavEntry>.davCover(): ReaderPage? {
+    val images = asSequence().filter { it.isImage }
+    return (images.firstOrNull { isCoverImage(it.location.displayName) } ?: images.firstOrNull())?.readerPage()
+}
+
+private fun scatterChapter(location: RemoteLocation, title: String, entries: List<RemoteDavEntry>): LocalChapter {
+    val pages = entries.filter { it.isImage && !isCoverImage(it.location.displayName) }.map { it.readerPage() }
+    val version = remoteDigest(pages.joinToString("\n") { "${it.id}\t${it.remoteVersion.orEmpty()}" })
+    return LocalChapter(location.id, title, pages, version)
+}
 
 private fun RemoteDavEntry.readerPage(): ReaderPage = ReaderPage(location.id, name, 0, 0, remoteVersion = version?.encode())
 

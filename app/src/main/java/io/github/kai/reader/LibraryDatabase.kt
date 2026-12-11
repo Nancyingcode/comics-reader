@@ -38,6 +38,9 @@ data class BookSummary(
     val lastChapterId: String? = null,
 )
 
+internal val BookSummary.isWebDav: Boolean
+    get() = isRemote && RemoteLocation.fromId(sourceUri)?.isWebDav == true
+
 data class ChapterSummary(
     val id: String,
     val name: String,

@@ -146,7 +146,7 @@ class MainActivity : ComponentActivity() {
                             }
                             browser != null -> {
                                 BackHandler { if (browser.canGoBack) reader.webDavBack() else reader.closeWebDav() }
-                                WebDavScreen(browser, reader::webDavBack, reader::closeWebDav,
+                                WebDavScreen(browser, covers, reader::webDavBack, reader::closeWebDav,
                                     reader::browseWebDav, reader::importWebDav, reader::retryOperation)
                             }
                             selected != null -> bookState.SaveableStateProvider(selected.id) {
