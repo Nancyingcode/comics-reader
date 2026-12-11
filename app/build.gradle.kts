@@ -1,7 +1,18 @@
+import java.net.URI
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
     id("com.google.devtools.ksp")
+}
+
+val otaEndpoint = providers.gradleProperty("kaiOtaQueryUrl").orNull.orEmpty()
+val otaBaseline = providers.gradleProperty("kaiTinkerId").orNull.orEmpty()
+if (otaEndpoint.isNotEmpty()) {
+    val uri = URI.create(otaEndpoint)
+    require(uri.scheme == "https" && uri.host != null && uri.userInfo == null &&
+        uri.query == null && uri.fragment == null && uri.path.endsWith("/tinker/updates"))
+    require(otaBaseline.matches(Regex("[a-zA-Z0-9_.-]{1,128}")))
 }
 
 android {
@@ -13,8 +24,10 @@ android {
         applicationId = "io.github.kai.reader"
         minSdk = 26
         targetSdk = 37
-        versionCode = 5
-        versionName = "0.4.1"
+        versionCode = 6
+        versionName = "0.4.2"
+        manifestPlaceholders["kaiTinkerId"] = otaBaseline.ifEmpty { "unconfigured" }
+        resValue("string", "kai_ota_query_url", otaEndpoint)
         ndk {
             abiFilters.addAll(listOf("arm64-v8a", "x86_64", "armeabi-v7a", "x86"))
         }
@@ -33,7 +46,7 @@ android {
         }
     }
 
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; resValues = true }
     // 回环 CA 与推理诊断只用于验收，普通 APK 使用 Android 默认的 TLS 信任配置。
     if (providers.gradleProperty("kaiStage4Fixture").orNull == "true") {
         sourceSets.getByName("debug") {
@@ -56,6 +69,8 @@ ksp {
 }
 
 dependencies {
+    implementation("com.tencent.tinker:tinker-android-lib:1.9.15.5")
+    implementation("com.tencent.tinker:tinker-android-loader:1.9.15.5")
     // Lint 32.2.1 在 API 37.0 上未解析 SDK 基类。升级后复验 Activity 继承检查即可移除。
     compileOnly(files(androidComponents.sdkComponents.bootClasspath))
     implementation(platform("androidx.compose:compose-bom:2025.10.01"))

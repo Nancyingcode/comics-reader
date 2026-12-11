@@ -1,6 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <application
+        android:name=".ReaderApplication"
         android:allowBackup="false"
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/backup_rules"
@@ -8,6 +10,8 @@
         android:icon="@drawable/ic_reader"
         android:label="@string/app_name"
         android:theme="@style/Theme.KaiReader">
+        <meta-data android:name="TINKER_ID" android:value="${kaiTinkerId}" />
+        <service android:name=".ReaderPatchResultService" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <activity
             android:name=".MainActivity"
             android:exported="true">
