@@ -113,6 +113,7 @@ class MainActivity : ComponentActivity() {
                                 var showChapters by rememberSaveable { mutableStateOf(false) }
                                 ReaderScreen(
                                     chapter = chapter,
+                                    chapters = reader.readingChapters,
                                     readingMode = if (!selected.isWebDav) null
                                         else if (reader.readingOffline) "离线阅读" else "在线阅读",
                                     window = window,
@@ -122,14 +123,16 @@ class MainActivity : ComponentActivity() {
                                     thumbnails = covers,
                                     indexedAt = selected.indexedAt,
                                     initialAnchor = reader.currentAnchor,
-                                    onAnchor = { reader.reportAnchor(session, it) },
+                                    onAnchor = { anchor, visible -> reader.reportAnchor(session, anchor, visible) },
                                     onSaveAnchor = reader::flushAnchor,
                                     onChapterList = { showChapters = true },
-                                    onNextChapter = reader.nextChapterId?.let { { reader.openChapter(it, fromStart = true) } },
-                                    onReloadChapter = { reader.reopenChapter(chapter.id) },
-                                    onSaveOffline = {
+                                    previousEdge = reader.previousChapterEdge,
+                                    nextEdge = reader.nextChapterEdge,
+                                    onLoadEdge = { id, retry -> reader.loadReaderEdge(session, id, retry) },
+                                    onReloadChapter = reader::reopenChapter,
+                                    onSaveOffline = { chapterId ->
                                         reader.closeReader()
-                                        reader.requestOfflineManager(chapter.id)
+                                        reader.requestOfflineManager(chapterId)
                                     },
                                     onClose = reader::closeReader,
                                     appearance = appearance,

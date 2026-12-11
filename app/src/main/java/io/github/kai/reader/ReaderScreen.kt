@@ -15,6 +15,9 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.FlingBehavior
+import androidx.compose.foundation.gestures.ScrollScope
+import androidx.compose.foundation.gestures.ScrollableDefaults
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.layout.Box
@@ -24,7 +27,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.material3.MaterialTheme
@@ -98,6 +103,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val PAGE_PREVIEW_WIDTH_PX = 96
 private const val RECENT_STRIP_BYTES = 16 * 1024 * 1024
@@ -107,6 +113,7 @@ private enum class PlaybackSheetMode { Start, Resume }
 @Composable
 internal fun ReaderScreen(
     chapter: LocalChapter,
+    chapters: List<OpenedChapter>,
     readingMode: String?,
     window: Window,
     fitFullPageWhenImmersive: Boolean,
@@ -115,12 +122,14 @@ internal fun ReaderScreen(
     thumbnails: ImageLoader,
     indexedAt: Long,
     initialAnchor: ReadingAnchor?,
-    onAnchor: (ReadingAnchor) -> Unit,
+    onAnchor: (ReadingAnchor, IntRange?) -> Unit,
     onSaveAnchor: () -> Unit,
     onChapterList: () -> Unit,
-    onNextChapter: (() -> Unit)?,
-    onReloadChapter: () -> Unit,
-    onSaveOffline: () -> Unit,
+    previousEdge: ReaderChapterEdge?,
+    nextEdge: ReaderChapterEdge?,
+    onLoadEdge: (chapterId: String, retry: Boolean) -> Unit,
+    onReloadChapter: (String) -> Unit,
+    onSaveOffline: (String) -> Unit,
     onClose: () -> Unit,
     appearance: ReaderAppearance,
     appearanceError: String?,
@@ -130,26 +139,27 @@ internal fun ReaderScreen(
     superResolution: ReaderSuperResolution,
 ) {
     val firstPage = chapter.pages.firstOrNull() ?: return
-    val position = remember(chapter.id) {
+    val position = remember {
         ReadingPosition(initialAnchor ?: ReadingAnchor(firstPage.id, 0.0))
     }
+    val content = remember(chapters) { ReaderContent(chapters) }
     val reportAnchor by rememberUpdatedState(onAnchor)
-    val persistAnchor = { reportAnchor(position.anchor()) }
+    val persistAnchor = { reportAnchor(position.anchor(), position.viewport?.visibleChapters()) }
     val close = {
         persistAnchor()
         onClose()
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateFlow.collectAsStateWithLifecycle()
-    var controlsVisible by rememberSaveable(chapter.id) { mutableStateOf(false) }
-    var progressDragging by remember(chapter.id) { mutableStateOf(false) }
-    var playingSpeed by remember(chapter.id) { mutableStateOf<ReaderPlaybackSpeed?>(null) }
-    var lastSpeed by remember(chapter.id) { mutableStateOf<ReaderPlaybackSpeed?>(null) }
-    var playbackSheet by remember(chapter.id) { mutableStateOf<PlaybackSheetMode?>(null) }
+    var controlsVisible by rememberSaveable { mutableStateOf(false) }
+    var progressDragging by remember { mutableStateOf(false) }
+    var playingSpeed by remember { mutableStateOf<ReaderPlaybackSpeed?>(null) }
+    var lastSpeed by remember { mutableStateOf<ReaderPlaybackSpeed?>(null) }
+    var playbackSheet by remember { mutableStateOf<PlaybackSheetMode?>(null) }
     val selectedSpeed = lastSpeed ?: playbackSpeed
     var headerHeightPx by remember { mutableIntStateOf(0) }
-    val controlsReveal = remember(chapter.id) { Animatable(if (controlsVisible) 1f else 0f) }
-    var retainControlsSpace by remember(chapter.id) { mutableStateOf(controlsVisible) }
+    val controlsReveal = remember { Animatable(if (controlsVisible) 1f else 0f) }
+    var retainControlsSpace by remember { mutableStateOf(controlsVisible) }
     val showControlsSpace = controlsVisible || retainControlsSpace
     val fitFullPage = fitFullPageWhenImmersive && !showControlsSpace
     LaunchedEffect(controlsReveal, controlsVisible) {
@@ -173,7 +183,7 @@ internal fun ReaderScreen(
     val superResolutionSupported = superResolution.isSupported
     val superResolutionReady by superResolution.ready.collectAsStateWithLifecycle(initialValue = false)
     val enhancing = shownAppearance.showSuperResolution
-    val enhancement = remember(chapter.id, superResolution, enhancing, superResolutionReady) {
+    val enhancement = remember(superResolution, enhancing, superResolutionReady) {
         ReaderEnhancement(context, superResolution)
     }
     // 逐帧滚动会在帧之间释放列表，后台推理仍须等用户暂停播放。
@@ -186,12 +196,15 @@ internal fun ReaderScreen(
             playbackSheet = null
         }
     }
-    val previews = remember(chapter.id, images) { mutableStateMapOf<String, ImageBitmap>() }
-    val measured = remember(chapter.pages) { mutableStateMapOf<String, ReaderPage>() }
-    val failures = remember(chapter.pages) { mutableStateMapOf<String, PageReadFailure>() }
-    val missingSizes = remember(chapter.pages) { chapter.pages.count { !it.hasDimensions } }
+    val previews = remember(images) { mutableStateMapOf<String, ImageBitmap>() }
+    val measured = remember { mutableStateMapOf<String, ReaderPage>() }
+    val failures = remember { mutableStateMapOf<String, PageReadFailure>() }
+    LaunchedEffect(content) {
+        measured.keys.retainAll(content.pageIds)
+        failures.keys.retainAll(content.pageIds)
+    }
     val scrollScope = rememberCoroutineScope()
-    val hideControlsOnScroll = remember(chapter.id) {
+    val readingScroll = remember {
         object : NestedScrollConnection {
             private var pendingHide: Job? = null
 
@@ -211,6 +224,7 @@ internal fun ReaderScreen(
                 }
                 return Offset.Zero
             }
+
         }
     }
 
@@ -231,19 +245,9 @@ internal fun ReaderScreen(
     }
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-        val panelViewport = position.viewport
         if (showControlsSpace) {
-            val atChapterEnd by remember(panelViewport) {
-                derivedStateOf { panelViewport?.isAtChapterEnd == true }
-            }
-            val advanceChapter = onNextChapter?.takeIf { atChapterEnd }?.let { next ->
-                {
-                    persistAnchor()
-                    next()
-                }
-            }
             ReaderHeader(
-                chapter.name, readingMode, close, advanceChapter, enabled = controlsVisible,
+                chapter.name, readingMode, close, enabled = controlsVisible,
                 modifier = Modifier.onSizeChanged { headerHeightPx = it.height }
                     .readerControlsMotion(controlsReveal.asState(), -ControlsTravel, controlsVisible),
             )
@@ -255,34 +259,51 @@ internal fun ReaderScreen(
                 val resolvedPages = measured.toMap()
                 // Changing the list state during a drag or fling would interrupt it when remote sizes arrive.
                 val appliedSizes = position.viewport?.takeIf { current ->
-                    val sameViewportSize = current.layout.widthPx == width && current.layout.viewportHeightPx == height
+                    val sameViewportSize = current.matchesViewport(width, height, fitFullPage)
                     val hasNewSizes = current.measuredPages != resolvedPages
                     sameViewportSize && hasNewSizes && (current.isMoving || progressDragging)
                 }?.measuredPages ?: resolvedPages
-                val viewport = remember(chapter.pages, appliedSizes, width, height, fitFullPage) {
-                    val previous = Snapshot.withoutReadObservation {
-                        position.viewport?.let { current -> current.location().copy(anchor = current.readingAnchor()) }
-                    }
-                    val pages = if (missingSizes == 0) chapter.pages else chapter.pages.map { page ->
-                        if (page.hasDimensions) page else appliedSizes[page.id] ?: page.copy(width = width, height = height)
-                    }
+                val pages = remember(content, appliedSizes, width, height) {
+                    content.pages.map { it.source.withReaderDimensions(appliedSizes, width, height) }
+                }
+                val viewport = remember(content, pages, appliedSizes, width, height, fitFullPage) {
+                    val previous = Snapshot.withoutReadObservation { position.viewport }
+                    val sharedList = previous?.takeIf { it.matchesViewport(width, height, fitFullPage) &&
+                        it.measuredPages == appliedSizes }?.listState
                     val layout = ReaderLayout(pages, width, height, fitFullPage)
-                    val start = layout.restoreViewport(previous, position.initialAnchor)
-                    val restoredAnchor = if (fitFullPage) start.anchor else previous?.anchor ?: position.initialAnchor
-                    val frames = if (fitFullPageWhenImmersive) {
+                    val requestedAnchor = Snapshot.withoutReadObservation { previous?.readingAnchor() } ?: position.initialAnchor
+                    val anchorChapter = content.byPage[requestedAnchor.pageId]?.chapter?.chapter
+                    val restoresChapterEnd = requestedAnchor.fraction == 1.0 && anchorChapter?.pages?.last()?.id == requestedAnchor.pageId
+                    val viewportAnchor = when {
+                        restoresChapterEnd -> {
+                            val chapterLayout = ReaderLayout(
+                                anchorChapter.pages.map { it.withReaderDimensions(appliedSizes, width, height) },
+                                width, height, fitFullPage,
+                            )
+                            chapterLayout.atProgress(1.0).anchor
+                        }
+                        fitFullPage && sharedList == null -> requestedAnchor.copy(fraction = 0.0)
+                        else -> requestedAnchor
+                    }
+                    val start = layout.atAnchor(viewportAnchor)
+                    val restoredAnchor = if (fitFullPage && !restoresChapterEnd && sharedList == null) start.anchor else requestedAnchor
+                    // 章节插入、移除时保留 LazyListState，按条带 key 维持手势、惯性和画面位置。
+                    val frames = if (sharedList != null) previous.frames else if (fitFullPageWhenImmersive) {
                         ReaderTransitionFrames(position.viewport?.captureFrame())
                     } else null
-                    ReaderViewport(layout, start, restoredAnchor, appliedSizes, frames)
+                    ReaderViewport(content, layout, fitFullPage, start, restoredAnchor, appliedSizes, frames, sharedList)
                 }
                 SideEffect { position.viewport = viewport }
+                val currentViewport by rememberUpdatedState(viewport)
+                val currentNextEdge by rememberUpdatedState(nextEdge)
                 val speed = playingSpeed
-                LaunchedEffect(viewport, speed, playbackReady) {
+                LaunchedEffect(viewport.listState, speed, playbackReady) {
                     if (speed == null || !playbackReady) return@LaunchedEffect
                     snapshotFlow { !viewport.isMoving }.first { it }
                     val isPlaying = {
                         playingSpeed == speed && !controlsVisible && lifecycle.currentState == Lifecycle.State.RESUMED
                     }
-                    viewport.play(speed, isPlaying)
+                    viewport.play(speed, isPlaying, { currentViewport }, { currentNextEdge })
                     if (isPlaying()) {
                         playingSpeed = null
                         controlsVisible = true
@@ -296,17 +317,16 @@ internal fun ReaderScreen(
                         viewport.step(direction, turnPage, scrollScope)
                     }
                 }
-                val currentViewport by rememberUpdatedState(viewport)
                 LaunchedEffect(viewport) {
-                    snapshotFlow { viewport.location() }.collect { location ->
+                    snapshotFlow { viewport.readingAnchor() to viewport.visibleChapters() }.collect { (anchor, visible) ->
                         val isCurrentViewport = position.viewport === viewport
-                        if (isCurrentViewport && location == viewport.location()) reportAnchor(viewport.readingAnchor(location))
+                        if (isCurrentViewport && anchor == viewport.readingAnchor()) reportAnchor(anchor, visible)
                     }
                 }
 
-                if (missingSizes > resolvedPages.size) {
-                    val nearby by remember(viewport) { derivedStateOf { viewport.nearbyPageIndexes(chapter.pages.size) } }
-                    val candidates = nearby.map { chapter.pages[it] }
+                if (content.missingSizes > resolvedPages.size) {
+                    val nearby by remember(viewport) { derivedStateOf { viewport.nearbyPageIndexes(content.pages.size) } }
+                    val candidates = nearby.map { content.pages[it].source }
                     // 先取得目标页尺寸，再预取邻页，避免网络慢时邻页占满可用连接。
                     val focus = candidates.firstOrNull()
                     fun needsMeasurement(page: ReaderPage) =
@@ -329,16 +349,17 @@ internal fun ReaderScreen(
                 }
                 PagePreviewLoader(viewport, images, previews)
                 val allowInference = if (canEnhance) rememberSuperResolutionPermission(viewport) else null
-                val recentStrips = remember(chapter.id, images, width) {
+                val recentStrips = remember(images, width) {
                     object : LruCache<ReaderStrip, Bitmap>(RECENT_STRIP_BYTES) {
                         override fun sizeOf(key: ReaderStrip, value: Bitmap) = value.allocationByteCount
                     }
                 }
                 LazyColumn(
                     state = viewport.listState,
+                    flingBehavior = rememberChapterFling(viewport.listState, previousEdge, nextEdge),
                     modifier = Modifier.fillMaxSize().readerTransition(viewport, filter)
-                        .nestedScroll(hideControlsOnScroll)
-                        .pointerInput(chapter.id) {
+                        .nestedScroll(readingScroll)
+                        .pointerInput(Unit) {
                             var tapStartedAtRest = false
                             var tapStartedDuringPlayback = false
                             detectTapGestures(
@@ -349,10 +370,10 @@ internal fun ReaderScreen(
                                 },
                                 onTap = {
                                     if (tapStartedDuringPlayback) {
-                                        hideControlsOnScroll.cancelPendingHide()
+                                        readingScroll.cancelPendingHide()
                                         controlsVisible = true
                                     } else if (tapStartedAtRest && !currentViewport.isMoving) {
-                                        hideControlsOnScroll.cancelPendingHide()
+                                        readingScroll.cancelPendingHide()
                                         controlsVisible = !controlsVisible
                                     }
                                 },
@@ -362,17 +383,21 @@ internal fun ReaderScreen(
                     val layout = viewport.layout
                     // 补齐邻页尺寸会改变下标，已显示的图块应继续使用现有位图。
                     items(layout.stripCount, key = layout::stripKey) { index ->
-                        val strip = remember(layout, index) { layout.strip(index) }
-                        val source = chapter.pages[strip.pageNumber - 1]
-                        val reload = { persistAnchor(); onReloadChapter() }
+                        val globalStrip = remember(layout, index) { layout.strip(index) }
+                        val page = content.pages[globalStrip.pageNumber - 1]
+                        val strip = globalStrip.copy(pageNumber = page.number)
+                        val source = page.source
+                        val chapterId = page.chapter.chapter.id
+                        val reload = { persistAnchor(); onReloadChapter(chapterId) }
+                        val saveOffline = { onSaveOffline(chapterId) }
+                        val stripKey = layout.stripKey(index)
                         if (!source.hasDimensions && source.id !in appliedSizes) {
                             val failure = failures[source.id]
-                            RegisterPlaybackStrip(viewport, index, if (failure == null) PlaybackContent.Loading else PlaybackContent.Failed)
+                            RegisterPlaybackStrip(viewport, stripKey, if (failure == null) PlaybackContent.Loading else PlaybackContent.Failed)
                             Box(Modifier.fillMaxWidth().stripFrame(strip, fitImage = false), contentAlignment = Alignment.Center) {
                                 if (failure == null) CircularProgressIndicator() else {
-                                    RegisterStripFrame(viewport.frames, index, null)
-                                    PageRetry(failure, onRetry = { failures.remove(source.id) }, onReload = reload,
-                                        onSaveOffline = onSaveOffline)
+                                    RegisterStripFrame(viewport.frames, stripKey, null)
+                                    PageRetry(failure, onRetry = { failures.remove(source.id) }, onReload = reload, onSaveOffline = saveOffline)
                                 }
                             }
                         } else {
@@ -382,24 +407,36 @@ internal fun ReaderScreen(
                             val displayWidth = strip.fittedPage?.widthPx ?: width
                             MangaStrip(
                                 strip, displayWidth, images, previews[strip.page.id], recentStrips, filter,
-                                viewport, index,
+                                viewport, stripKey,
                                 enhancement, if (canEnhance) visibleRows else null,
-                                allowInference = allowInference?.value == true, onReload = reload, onSaveOffline = onSaveOffline,
+                                allowInference = allowInference?.value == true, onReload = reload, onSaveOffline = saveOffline,
                             )
                         }
                     }
                 }
+                val atStart by remember(viewport) { derivedStateOf { viewport.isAtChapterStart } }
+                val atEnd by remember(viewport) { derivedStateOf { viewport.isAtChapterEnd } }
+                if (atStart && previousEdge != null) {
+                    ReaderEdgeStatus(previousEdge, onLoadEdge, onSaveOffline, Modifier.align(Alignment.TopCenter))
+                }
+                if (atEnd && nextEdge != null) {
+                    ReaderEdgeStatus(nextEdge, onLoadEdge, onSaveOffline, Modifier.align(Alignment.BottomCenter))
+                }
                 if (showControlsSpace) {
+                    val chapterLayout = remember(chapter.pages, appliedSizes, width, height, fitFullPage) {
+                        ReaderLayout(chapter.pages.map { it.withReaderDimensions(appliedSizes, width, height) }, width, height, fitFullPage)
+                    }
+                    val inChapter = chapterLayout.atAnchor(viewport.readingAnchor())
                     ChapterProgressPanel(
-                        layout = viewport.layout,
-                        current = viewport.location(),
+                        layout = chapterLayout,
+                        current = inChapter,
                         chapterId = chapter.id,
                         indexedAt = indexedAt,
                         thumbnails = thumbnails,
                         decodedPage = { previews[it] },
                         colorFilter = filter,
                         onSeek = { progress ->
-                            val target = viewport.layout.atProgress(progress)
+                            val target = viewport.layout.atAnchor(chapterLayout.atProgress(progress).anchor)
                             if (target != viewport.location()) {
                                 viewport.frames?.previous = viewport.captureFrame()
                                 viewport.seek(target, scrollScope)
@@ -408,7 +445,7 @@ internal fun ReaderScreen(
                         onDragging = { dragging ->
                             progressDragging = dragging
                             if (dragging) {
-                                hideControlsOnScroll.cancelPendingHide()
+                                readingScroll.cancelPendingHide()
                                 if (viewport.listState.isScrollInProgress) {
                                     scrollScope.launch { viewport.listState.stopScroll(MutatePriority.PreventUserInput) }
                                 }
@@ -426,12 +463,12 @@ internal fun ReaderScreen(
                         },
                         playbackSpeed = selectedSpeed,
                         canStartPlayback = !viewport.isAtChapterEnd && if (fitFullPageWhenImmersive) {
-                            chapter.pages.size > 1
+                            content.pages.size > 1
                         } else {
                             viewport.layout.scrollablePx > headerHeightPx
                         },
                         onPlayback = {
-                            hideControlsOnScroll.cancelPendingHide()
+                            readingScroll.cancelPendingHide()
                             playbackSheet = PlaybackSheetMode.Start
                         },
                         enabled = controlsVisible,
@@ -528,46 +565,81 @@ private class ReadingPosition(val initialAnchor: ReadingAnchor) {
     fun anchor(): ReadingAnchor = viewport?.readingAnchor() ?: initialAnchor
 }
 
+private data class ReaderBookPage(val source: ReaderPage, val chapter: OpenedChapter, val number: Int)
+
+private class ReaderContent(chapters: List<OpenedChapter>) {
+    val pages = chapters.flatMap { opened ->
+        opened.chapter.pages.mapIndexed { index, page -> ReaderBookPage(page, opened, index + 1) }
+    }
+    val byPage = pages.associateBy { it.source.id }
+    val pageIds: Set<String> get() = byPage.keys
+    val missingSizes = pages.count { !it.source.hasDimensions }
+    val nextChapterId = chapters.last().nextChapterId
+}
+
 private val ReaderPage.hasDimensions: Boolean get() = width > 0 && height > 0
+
+private fun ReaderPage.withReaderDimensions(measured: Map<String, ReaderPage>, width: Int, height: Int): ReaderPage =
+    if (hasDimensions) this else measured[id] ?: copy(width = width, height = height)
 
 @OptIn(ExperimentalFoundationApi::class)
 private class ReaderViewport(
+    private val content: ReaderContent,
     val layout: ReaderLayout,
+    private val fitFullPage: Boolean,
     private val initialLocation: ReaderLocation,
     private val restoredAnchor: ReadingAnchor,
     val measuredPages: Map<String, ReaderPage>,
     val frames: ReaderTransitionFrames?,
+    sharedList: LazyListState?,
 ) {
-    val listState = LazyListState(
-        cacheWindow = LazyLayoutCacheWindow(0.5f, 0.25f),
+    val listState = sharedList ?: LazyListState(
+        cacheWindow = LazyLayoutCacheWindow(1f, 1f),
         firstVisibleItemIndex = initialLocation.stripIndex,
         firstVisibleItemScrollOffset = initialLocation.offsetPx,
     )
     private var pendingSeek by mutableStateOf<Seek?>(null)
     private var seekRevision by mutableIntStateOf(0)
     private var movedFromStart = false
-    val playbackStrips = mutableStateMapOf<Int, PlaybackContent>()
+    val playbackStrips = mutableStateMapOf<String, PlaybackContent>()
     val isMoving: Boolean get() = pendingSeek != null || listState.isScrollInProgress
     val isSeeking: Boolean get() = pendingSeek != null
+    fun matchesViewport(width: Int, height: Int, fit: Boolean): Boolean =
+        layout.widthPx == width && layout.viewportHeightPx == height && fitFullPage == fit
+
+    private val visibleStrips by derivedStateOf {
+        listState.layoutInfo.visibleItemsInfo.filter { it.index in 0 until layout.stripCount && it.key == layout.stripKey(it.index) }
+    }
+
+    fun visibleChapters(): IntRange? {
+        val first = visibleStrips.firstOrNull() ?: return null
+        val last = visibleStrips.last()
+        return chapterPosition(first)..chapterPosition(last)
+    }
+
+    private fun chapterPosition(item: LazyListItemInfo): Int =
+        content.pages[layout.strip(item.index).pageNumber - 1].chapter.chapterPosition
 
     fun captureFrame(): List<PositionedStrip>? {
         val buffer = frames ?: return null
         buffer.previous?.let { return it }
-        return listState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
-            val bitmap = buffer.loaded[item.index] ?: return@mapNotNull null
+        return visibleStrips.mapNotNull { item ->
+            val bitmap = buffer.loaded[item.key] ?: return@mapNotNull null
             val strip = layout.strip(item.index)
             val width = strip.fittedPage?.widthPx ?: layout.widthPx
             PositionedStrip(bitmap, IntOffset((layout.widthPx - width) / 2, item.offset), IntSize(width, strip.heightPx))
         }.takeIf { it.isNotEmpty() }
     }
+    val isAtChapterStart: Boolean get() =
+        listState.layoutInfo.visibleItemsInfo.isNotEmpty() && !listState.canScrollBackward
     val isAtChapterEnd: Boolean get() =
         listState.layoutInfo.visibleItemsInfo.isNotEmpty() && !listState.canScrollForward
 
     fun playbackContent(): PlaybackContent {
-        val visible = listState.layoutInfo.visibleItemsInfo
+        val visible = visibleStrips
         var loading = visible.isEmpty()
         for (item in visible) {
-            when (playbackStrips[item.index]) {
+            when (playbackStrips[item.key]) {
                 PlaybackContent.Failed -> return PlaybackContent.Failed
                 PlaybackContent.Ready -> Unit
                 else -> loading = true
@@ -576,19 +648,32 @@ private class ReaderViewport(
         return if (loading) PlaybackContent.Loading else PlaybackContent.Ready
     }
 
-    suspend fun play(speed: ReaderPlaybackSpeed, isPlaying: () -> Boolean) {
+    suspend fun play(
+        speed: ReaderPlaybackSpeed,
+        isPlaying: () -> Boolean,
+        viewport: () -> ReaderViewport,
+        nextEdge: () -> ReaderChapterEdge?,
+    ) {
         var previousFrame: Long? = null
         while (isPlaying()) {
-            val content = playbackContent()
+            val current = viewport()
+            val content = current.playbackContent()
             if (content == PlaybackContent.Loading) {
                 previousFrame = null
-                snapshotFlow { playbackContent() }.first { it != PlaybackContent.Loading }
+                snapshotFlow { viewport().playbackContent() }.first { it != PlaybackContent.Loading }
                 continue
             }
-            if (content == PlaybackContent.Failed || isAtChapterEnd) return
+            if (content == PlaybackContent.Failed) return
+            if (current.isAtChapterEnd) {
+                fun canWaitForNext() = nextEdge()?.let { it.failure == null } == true
+                if (!canWaitForNext()) return
+                previousFrame = null
+                snapshotFlow { !viewport().isAtChapterEnd || !canWaitForNext() }.first { it }
+                continue
+            }
             val now = withFrameNanos { it }
             if (!isPlaying()) return
-            if (playbackContent() != PlaybackContent.Ready) continue
+            if (viewport().playbackContent() != PlaybackContent.Ready) continue
             val before = previousFrame
             previousFrame = now
             if (before == null) continue
@@ -600,27 +685,34 @@ private class ReaderViewport(
 
     fun location(): ReaderLocation {
         pendingSeek?.let { return it.target }
-        if (listState.layoutInfo.visibleItemsInfo.isEmpty()) return initialLocation
-        return layout.atStrip(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
+        val first = visibleStrips.firstOrNull() ?: return initialLocation
+        if (first.index != listState.firstVisibleItemIndex) return initialLocation
+        return layout.atStrip(first.index, listState.firstVisibleItemScrollOffset)
     }
 
     fun readingAnchor(location: ReaderLocation = location()): ReadingAnchor {
         // A short final page can be fully visible even when the top of the viewport is on the previous page.
         if (seekRevision != 0 || location != initialLocation) movedFromStart = true
-        return if (movedFromStart) location.anchor else restoredAnchor
+        if (!movedFromStart) return restoredAnchor
+        val lastPage = content.pages.last()
+        // 书末很短的一章可能只有屏幕下半部分能显示，续读仍应定位到最后一章。
+        if (content.nextChapterId == null && isAtChapterEnd &&
+            content.byPage[location.anchor.pageId]?.chapter !== lastPage.chapter
+        ) return ReadingAnchor(lastPage.source.id, 1.0)
+        return location.anchor
     }
 
     fun previewPages(): List<ReaderPage> {
         val target = pendingSeek?.target
         if (target != null) return layout.previewPages(target.stripIndex, target.stripIndex)
-        val visible = listState.layoutInfo.visibleItemsInfo
+        val visible = visibleStrips
         val first = visible.firstOrNull()?.index ?: initialLocation.stripIndex
         val last = visible.lastOrNull()?.index ?: first
         return layout.previewPages(first, last)
     }
 
     fun nearbyPageIndexes(count: Int): List<Int> {
-        val visible = listState.layoutInfo.visibleItemsInfo
+        val visible = visibleStrips
         val target = pendingSeek?.target
         val first = target?.pageNumber?.minus(1) ?: visible.firstOrNull()?.let { layout.strip(it.index).pageNumber - 1 }
             ?: (initialLocation.pageNumber - 1)
@@ -631,7 +723,8 @@ private class ReaderViewport(
     fun enhancementRows(index: Int, strip: ReaderStrip): IntRange? {
         if (isMoving) return null
         val layoutInfo = listState.layoutInfo
-        val item = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index } ?: return null
+        val key = layout.stripKey(index)
+        val item = layoutInfo.visibleItemsInfo.firstOrNull { it.key == key } ?: return null
         val imageTop = item.offset
         val top = (layoutInfo.viewportStartOffset - imageTop).coerceAtLeast(0)
         val bottom = (layoutInfo.viewportEndOffset - imageTop).coerceAtMost(strip.heightPx)
@@ -677,7 +770,6 @@ private fun ReaderHeader(
     name: String,
     readingMode: String?,
     onClose: () -> Unit,
-    onNextChapter: (() -> Unit)?,
     enabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -694,8 +786,67 @@ private fun ReaderHeader(
             if (readingMode != null) {
                 Text(readingMode, Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.labelMedium)
             }
-            if (onNextChapter != null) {
-                TextButton(onClick = onNextChapter, enabled = enabled) { Text("下一章", maxLines = 1) }
+        }
+    }
+}
+
+@Composable
+private fun ReaderEdgeStatus(
+    edge: ReaderChapterEdge,
+    onLoad: (String, Boolean) -> Unit,
+    onSaveOffline: (String) -> Unit,
+    modifier: Modifier,
+) {
+    LaunchedEffect(edge) {
+        if (edge.failure == null) onLoad(edge.chapterId, false)
+    }
+    Surface(modifier.padding(12.dp), shape = MaterialTheme.shapes.medium, tonalElevation = 3.dp) {
+        if (edge.failure == null) {
+            CircularProgressIndicator(Modifier.padding(12.dp).size(24.dp).semantics { contentDescription = "正在加载相邻章节" })
+        } else {
+            Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(edge.failure, style = MaterialTheme.typography.bodySmall)
+                if (edge.needsOffline) {
+                    TextButton(onClick = { onSaveOffline(edge.chapterId) }) { Text("保存离线") }
+                } else {
+                    TextButton(onClick = { onLoad(edge.chapterId, true) }) { Text("重试加载章节") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun rememberChapterFling(
+    listState: LazyListState,
+    previousEdge: ReaderChapterEdge?,
+    nextEdge: ReaderChapterEdge?,
+): FlingBehavior {
+    val defaultFling = ScrollableDefaults.flingBehavior()
+    val previous by rememberUpdatedState(previousEdge)
+    val next by rememberUpdatedState(nextEdge)
+    return remember(defaultFling, listState) {
+        object : FlingBehavior {
+            override suspend fun ScrollScope.performFling(initialVelocity: Float): Float {
+                var velocity = initialVelocity
+                while (true) {
+                    velocity = with(defaultFling) { performFling(velocity) }
+                    if (velocity == 0f) return velocity
+                    val forward = velocity > 0f
+                    fun edge() = if (forward) next else previous
+                    fun canScroll() = if (forward) listState.canScrollForward else listState.canScrollBackward
+                    val waitingForChapter = edge()?.let { it.failure == null } == true && !canScroll()
+                    if (!waitingForChapter) return velocity
+                    // 预读尚未完成时短暂保留剩余速度，新手势仍可立即接管。
+                    val attached = withTimeoutOrNull(2_000) {
+                        snapshotFlow {
+                            val pending = edge()
+                            canScroll() || pending == null || pending.failure != null
+                        }.first { it }
+                        canScroll()
+                    }
+                    if (attached != true) return velocity
+                }
             }
         }
     }
@@ -721,24 +872,24 @@ private data class PositionedStrip(val bitmap: ImageBitmap, val offset: IntOffse
 
 private class ReaderTransitionFrames(previous: List<PositionedStrip>?) {
     // 仅持有已组成的图块和切换前的一屏，复用解码结果，避免头显同步截屏或重复分配整屏位图。
-    val loaded = mutableStateMapOf<Int, ImageBitmap?>()
+    val loaded = mutableStateMapOf<String, ImageBitmap?>()
     var previous by mutableStateOf(previous)
 }
 
 @Composable
-private fun RegisterStripFrame(frames: ReaderTransitionFrames?, index: Int, bitmap: ImageBitmap?) {
+private fun RegisterStripFrame(frames: ReaderTransitionFrames?, key: String, bitmap: ImageBitmap?) {
     if (frames == null) return
-    DisposableEffect(frames, index, bitmap) {
-        frames.loaded[index] = bitmap
-        onDispose { frames.loaded.remove(index) }
+    DisposableEffect(frames, key, bitmap) {
+        frames.loaded[key] = bitmap
+        onDispose { frames.loaded.remove(key) }
     }
 }
 
 @Composable
-private fun RegisterPlaybackStrip(viewport: ReaderViewport, index: Int, content: PlaybackContent) {
-    DisposableEffect(viewport, index, content) {
-        viewport.playbackStrips[index] = content
-        onDispose { viewport.playbackStrips.remove(index) }
+private fun RegisterPlaybackStrip(viewport: ReaderViewport, key: String, content: PlaybackContent) {
+    DisposableEffect(viewport, key, content) {
+        viewport.playbackStrips[key] = content
+        onDispose { viewport.playbackStrips.remove(key) }
     }
 }
 
@@ -752,7 +903,7 @@ private fun Modifier.readerTransition(viewport: ReaderViewport, colorFilter: Col
             val visible = viewport.listState.layoutInfo.visibleItemsInfo
             // 解码失败也应放行，让用户看到重试入口。触摸滚动优先响应新的阅读位置。
             !viewport.isSeeking && (viewport.listState.isScrollInProgress ||
-                (visible.isNotEmpty() && visible.all { frames.loaded.containsKey(it.index) }))
+                (visible.isNotEmpty() && visible.all { frames.loaded.containsKey(it.key) }))
         }.first { it }
         frames.previous = null
     }
@@ -802,7 +953,7 @@ private fun MangaStrip(
     recentStrips: LruCache<ReaderStrip, Bitmap>,
     colorFilter: ColorFilter?,
     viewport: ReaderViewport,
-    index: Int,
+    stripKey: String,
     enhancement: ReaderEnhancement,
     visibleRows: IntRange?,
     allowInference: Boolean,
@@ -811,7 +962,7 @@ private fun MangaStrip(
 ) {
     var attempt by remember { mutableIntStateOf(0) }
     val cached = remember(strip, recentStrips) { if (strip.keepRecentBitmap) recentStrips.get(strip) else null }
-    val image by key(images, strip, width, attempt) {
+    val image by key(images, strip.page, strip.sourceTop, strip.sourceBottom, width, attempt) {
         val initial = cached?.let { StripImage.Ready(it.asImageBitmap()) } ?: StripImage.Loading
         produceState<StripImage>(initial) {
             if (cached != null) return@produceState
@@ -828,14 +979,14 @@ private fun MangaStrip(
     }
 
     if (image !is StripImage.Loading) {
-        RegisterStripFrame(viewport.frames, index, (image as? StripImage.Ready)?.bitmap)
+        RegisterStripFrame(viewport.frames, stripKey, (image as? StripImage.Ready)?.bitmap)
     }
     val playbackContent = when (image) {
         StripImage.Loading -> PlaybackContent.Loading
         is StripImage.Ready -> PlaybackContent.Ready
         is StripImage.Failed -> PlaybackContent.Failed
     }
-    RegisterPlaybackStrip(viewport, index, playbackContent)
+    RegisterPlaybackStrip(viewport, stripKey, playbackContent)
     Box(
         modifier = Modifier.fillMaxWidth().stripFrame(strip, fitImage = image !is StripImage.Failed),
         contentAlignment = Alignment.Center,
