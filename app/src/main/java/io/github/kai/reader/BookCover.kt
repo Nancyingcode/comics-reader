@@ -6,7 +6,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -32,6 +34,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -44,8 +47,10 @@ import coil3.decode.DataSource
 import coil3.fetch.Fetcher
 import coil3.fetch.ImageFetchResult
 import coil3.memory.MemoryCache
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
+import java.io.IOException
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
@@ -62,6 +67,8 @@ private data class ThumbnailRequest(
     val cacheKey: String,
 )
 
+private data class DavCoverRequest(val entry: RemoteDavEntry, val width: Int, val height: Int)
+
 private const val PAGE_THUMBNAIL_WIDTH = 224
 private const val PAGE_THUMBNAIL_HEIGHT = 374
 // When a fling settles, only start as many Coil requests as the grid can actually serve.
@@ -69,6 +76,8 @@ private val gridRequests = Semaphore(4)
 
 internal fun coverImageLoader(context: Context, images: LocalImages): ImageLoader {
     val seekSlot = Semaphore(1)
+    // Fast scrolling can compose several remote covers before any network request completes.
+    val davSlots = Semaphore(3)
     val factory = Fetcher.Factory<ThumbnailRequest> { request, _, _ ->
         Fetcher {
             val (page, width, height, chapterId, region, seekPreview, cacheKey) = request
@@ -76,7 +85,8 @@ internal fun coverImageLoader(context: Context, images: LocalImages): ImageLoade
             val generation = cache.generation.takeIf { chapterId != null && region == null }
             val cached = if (generation != null) cache.read(cacheKey) else null
             val bitmap = cached ?: if (chapterId == null) {
-                images.thumbnail(page, width, height)
+                if (isRemoteCoverPlaceholder(page.id)) davSlots.withPermit { images.thumbnail(page, width, height) }
+                else images.thumbnail(page, width, height)
             } else if (seekPreview) {
                 seekSlot.withPermit { images.preview(chapterId, page, width, height, region, true) }
             } else images.preview(chapterId, page, width, height, region, false)
@@ -84,7 +94,19 @@ internal fun coverImageLoader(context: Context, images: LocalImages): ImageLoade
             ImageFetchResult(bitmap.asImage(shareable = true), isSampled = true, dataSource = DataSource.DISK)
         }
     }
-    return ImageLoader.Builder(context.applicationContext).components { add(factory) }.build()
+    val davFactory = Fetcher.Factory<DavCoverRequest> { (entry, width, height), _, _ ->
+        Fetcher {
+            davSlots.withPermit {
+                val page = images.remote.previewWebDavCover(entry) ?: throw IOException("这个条目暂无封面。")
+                val bitmap = images.thumbnail(page, width, height)
+                ImageFetchResult(bitmap.asImage(shareable = true), isSampled = true, dataSource = DataSource.NETWORK)
+            }
+        }
+    }
+    return ImageLoader.Builder(context.applicationContext).components {
+        add(factory)
+        add(davFactory)
+    }.build()
 }
 
 internal fun ImageLoader.cachedPageThumbnail(page: ReaderPage, chapterId: String, indexedAt: Long): ImageBitmap? {
@@ -133,11 +155,44 @@ internal fun BookCover(
     modifier: Modifier,
     contentScale: ContentScale = ContentScale.Fit,
 ) {
+    CoverThumbnail(book.cover, book.indexedAt, loader, modifier, "${book.name}封面", contentScale,
+        fallbackIcon = if (book.isWebDav) R.drawable.ic_library_shelf else null)
+}
+
+@Composable
+internal fun CoverThumbnail(
+    page: ReaderPage,
+    indexedAt: Long,
+    loader: ImageLoader,
+    modifier: Modifier,
+    description: String,
+    contentScale: ContentScale,
+    fallbackIcon: Int? = null,
+) {
     BoxWithConstraints(modifier.thumbnailFrame()) {
         ThumbnailContent(
-            book.cover, null, book.indexedAt, loader, constraints.maxWidth.coerceAtLeast(1),
-            constraints.maxHeight.coerceAtLeast(1), "${book.name}封面", contentScale,
+            page, null, indexedAt, loader, constraints.maxWidth.coerceAtLeast(1),
+            constraints.maxHeight.coerceAtLeast(1), description, contentScale, fallbackIcon,
         )
+    }
+}
+
+@Composable
+internal fun WebDavEntryCover(entry: RemoteDavEntry, loader: ImageLoader, modifier: Modifier) {
+    BoxWithConstraints(modifier.thumbnailFrame(), contentAlignment = Alignment.Center) {
+        val context = LocalContext.current
+        val width = constraints.maxWidth.coerceAtLeast(1)
+        val height = constraints.maxHeight.coerceAtLeast(1)
+        val request = remember(context, entry, width, height) {
+            val version = entry.version?.takeIf { !entry.isDirectory && it.canMatch }
+            ImageRequest.Builder(context).data(DavCoverRequest(entry, width, height)).size(width, height)
+                .apply {
+                    if (version == null) memoryCachePolicy(CachePolicy.DISABLED)
+                    else memoryCacheKey("dav/${entry.location.id}/${version.encode()}/${width}x$height")
+                }.build()
+        }
+        val icon = if (entry.isDirectory) R.drawable.ic_dav_folder else R.drawable.ic_library_shelf
+        CoverImage(request, loader, "${entry.name}封面", ContentScale.Crop, icon)
     }
 }
 
@@ -215,6 +270,7 @@ private fun ThumbnailContent(
     height: Int,
     description: String?,
     contentScale: ContentScale,
+    fallbackIcon: Int? = null,
 ) {
     val cacheKey = remember(page.id, page.remoteVersion, page.archiveVersion, chapterId, indexedAt, width, height) {
         thumbnailKey(page, chapterId, indexedAt, width, height, null)
@@ -228,6 +284,23 @@ private fun ThumbnailContent(
     val request = remember(context, page, cacheKey) {
         ThumbnailRequest(page, width, height, chapterId, null, false, cacheKey).imageRequest(context)
     }
-    AsyncImage(model = request, imageLoader = loader, contentDescription = description,
-        contentScale = contentScale, modifier = Modifier.fillMaxSize())
+    CoverImage(request, loader, description, contentScale, fallbackIcon)
+}
+
+@Composable
+private fun CoverImage(
+    request: ImageRequest,
+    loader: ImageLoader,
+    description: String?,
+    contentScale: ContentScale,
+    fallbackIcon: Int?,
+) {
+    Box(contentAlignment = Alignment.Center) {
+        var loaded by remember(request) { mutableStateOf(false) }
+        if (fallbackIcon != null && !loaded) {
+            Icon(painterResource(fallbackIcon), null, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
+        }
+        AsyncImage(model = request, imageLoader = loader, contentDescription = description,
+            contentScale = contentScale, modifier = Modifier.fillMaxSize(), onSuccess = { loaded = true })
+    }
 }

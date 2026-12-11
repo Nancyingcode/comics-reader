@@ -181,7 +181,13 @@ internal class LibraryRepository private constructor(context: Context) {
     suspend fun chapterPreview(book: BookSummary, chapterId: String?): ChapterPreview? {
         val selected = chapterId?.let { dao.chapterSummary(book.id, it) }
         val row = selected ?: dao.chapterWindow(book.id, 0, 1).firstOrNull() ?: return null
-        val chapter = row.summary(book.isRemote)
+        val needsImageListing = book.isRemote && row.pageCount == 0 && ArchiveLocation.fromChapterId(row.id) == null
+        val previewRow = if (needsImageListing) {
+            // 散图只需读取目录元数据，可直接补齐旧索引和按需加载的章节。
+            prepareChapterPreview(book.id, row.id) {}
+            dao.chapterSummary(book.id, row.id) ?: return null
+        } else row
+        val chapter = previewRow.summary(book.isRemote)
         val needsArchive = chapter.isRemote && chapter.isIndexed && !remote.canPreviewChapter(chapter.id, chapter.sourceVersion)
         return ChapterPreview(chapter, needsArchive)
     }
