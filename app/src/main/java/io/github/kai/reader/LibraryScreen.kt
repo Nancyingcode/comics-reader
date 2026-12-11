@@ -1,6 +1,11 @@
 package io.github.kai.reader
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -43,6 +48,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -63,7 +69,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -171,12 +179,30 @@ private fun HomeScreen(
     isActive: () -> Boolean,
 ) {
     val search = query.text.trim()
+    val context = LocalContext.current
+    val updateUrl = stringResource(R.string.kai_ota_query_url)
+    val lanPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) ReaderUpdates.check(context) else ReaderUpdates.localNetworkDenied()
+    }
+    val updateStatus by ReaderUpdates.status.collectAsState()
+    if (updateStatus != null && isActive()) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = ReaderUpdates::dismiss,
+            title = { Text("阅读器热更新") },
+            text = { Text(updateStatus.orEmpty()) },
+            confirmButton = { androidx.compose.material3.TextButton(onClick = ReaderUpdates::dismiss) { Text("关闭") } },
+        )
+    }
     val books = reader.books
-    val visibleBooks = remember(books, search) {
-        if (search.isEmpty()) books else books.filter { it.name.contains(search, ignoreCase = true) }
+    var favoritesUnread by rememberSaveable { mutableStateOf(false) }
+    val visibleBooks = remember(books, search, favoritesUnread) {
+        books.filter { book ->
+            val matchesFilter = !favoritesUnread || (book.isFavorite && book.lastReadAt == null)
+            matchesFilter && book.name.contains(search, ignoreCase = true)
+        }
     }
     val recent = books.firstOrNull { it.lastReadAt != null }
-    val showResume = recent != null && search.isEmpty()
+    val showResume = recent != null && search.isEmpty() && !favoritesUnread
     Column(Modifier.fillMaxSize()) {
         LibrarySearchBar(
             query, onQueryChange, onDirectory, onArchive, onWebDav, onHttps, searchFocusRequester, onSearchFocusChanged,
@@ -187,7 +213,12 @@ private fun HomeScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(if (search.isEmpty()) "全部" else "搜索结果", style = MaterialTheme.typography.titleLarge)
+            val title = when {
+                favoritesUnread -> "收藏且未读"
+                search.isNotEmpty() -> "搜索结果"
+                else -> "全部"
+            }
+            Text(title, style = MaterialTheme.typography.titleLarge)
             Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainer) {
                 Text(
                     visibleBooks.size.toString(), Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
@@ -203,6 +234,22 @@ private fun HomeScreen(
                 }
                 if (active) {
                     DropdownMenu(expanded = showMore, onDismissRequest = { showMore = false }) {
+                        DropdownMenuItem(text = { Text(if (favoritesUnread) "显示全部" else "收藏且未读") }, onClick = {
+                            favoritesUnread = !favoritesUnread
+                            showMore = false
+                        })
+                        if (updateUrl.isNotBlank()) {
+                            DropdownMenuItem(text = { Text("检查热更新") }, onClick = {
+                                showMore = false
+                                val lanUpdate = android.net.Uri.parse(updateUrl).host?.endsWith(".local") == true
+                                if (Build.VERSION.SDK_INT >= 37 && lanUpdate &&
+                                    context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED) {
+                                    lanPermission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                                } else {
+                                    ReaderUpdates.check(context)
+                                }
+                            })
+                        }
                         DropdownMenuItem(text = { Text("清理阅读缓存") }, onClick = {
                             showMore = false
                             onClearCache()
@@ -224,6 +271,7 @@ private fun HomeScreen(
                 }
                 reader.libraryLoading -> LibraryEmptyState("正在读取书库…", loading = true)
                 search.isNotEmpty() -> LibraryEmptyState("没有找到匹配的图书")
+                favoritesUnread -> LibraryEmptyState("没有收藏且未读的图书")
                 else -> LibraryEmptyState("还没有图书", "点击右上角的导入图标添加漫画")
             }
             AnimatedSearchAction(

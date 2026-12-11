@@ -5,4 +5,10 @@
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">kai-reader-ota.local</domain>
+        <trust-anchors>
+            <certificates src="@raw/kai_ota_lan_root" />
+        </trust-anchors>
+    </domain-config>
 </network-security-config>
