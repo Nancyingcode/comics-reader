@@ -197,8 +197,10 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     internal fun importWebDav(entry: RemoteDavEntry? = null) {
+        val browser = webDavBrowser ?: return
+        val canImport = !loading && !browser.loading && browser.error == null
+        if (!canImport) return
         val folder = webDavTrail.lastOrNull() ?: return
-        closeWebDav()
         navigate("正在导入 WebDAV 漫画…", retriable = true) { progress ->
             val bookId = if (entry == null) {
                 library.importWebDavFolder(folder, progress)
@@ -465,13 +467,11 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         retryRequest = request
     }
 
+    internal fun retryWebDav() {
+        retryWebDavRequest?.invoke()
+    }
+
     internal fun retryOperation() {
-        val browser = webDavBrowser
-        val browseAgain = retryWebDavRequest
-        if (browser?.error != null && browseAgain != null) {
-            browseAgain()
-            return
-        }
         retryRequest?.let(::runNavigation)
     }
 
@@ -500,7 +500,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         finishReading()
     }
 
-    fun backToLibrary() {
+    fun closeBook() {
         closeReader()
         selectedBook = null
     }
