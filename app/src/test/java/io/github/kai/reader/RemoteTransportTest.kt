@@ -44,6 +44,21 @@ class RemoteTransportTest {
     val directory = TemporaryFolder()
 
     @Test
+    fun onlineImageUsesMemoryAndKeepsTheRequestedVersion() = runBlocking {
+        val source = RemoteLocation(parseRemoteUrl("https://dav.example/pictures/42.png"))
+        val expected = RemoteVersion(etag = "\"image-1\"", length = 10L)
+        val transport = RemoteTransport(OkHttpClient.Builder().addInterceptor { chain ->
+            assertEquals(expected.etag, chain.request().header("If-Match"))
+            chain.response(200, "manga page".toResponseBody(), headers = mapOf("ETag" to checkNotNull(expected.etag)))
+        }.build(), RemoteSpaceAllocator { _, _ -> error("Online pages must not allocate a file") })
+
+        val (bytes, actual) = transport.readImage(source, null, expected) {}
+
+        assertEquals("manga page", bytes.decodeToString())
+        assertTrue(expected.matches(actual))
+    }
+
+    @Test
     fun directoryUsesDepthOneAndAcceptsOnlyDirectChildren() = runBlocking {
         val root = webDavRoot("https://dav.example/library/", "漫画")
         val source = RemoteLocation(root, "account")

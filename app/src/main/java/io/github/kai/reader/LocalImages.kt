@@ -35,7 +35,11 @@ data class ReaderPage(
     val remoteVersion: String? = null,
     internal val remoteFile: File? = null,
     internal val isArchiveEntryFile: Boolean = false,
+    internal val remoteBytes: ByteArray? = null,
 )
+
+internal val ReaderPage.isWebDav: Boolean
+    get() = RemoteLocation.fromId(ArchiveLocation.fromPageId(id)?.sourceUri ?: id)?.isWebDav == true
 
 data class ReadingAnchor(val pageId: String, val fraction: Double)
 
@@ -97,7 +101,8 @@ class LocalImages(context: Context) {
         maxHeight: Int,
         region: PagePreviewRegion?,
         interactive: Boolean,
-    ): Bitmap = remote.withPreviewFile(chapterId, page) { backed ->
+        online: Boolean = false,
+    ): Bitmap = remote.withPreviewFile(chapterId, page, online) { backed ->
         thumbnailLocal(backed, maxWidth, maxHeight, region, forPage = true, interactive = interactive)
     }
 
@@ -113,7 +118,7 @@ class LocalImages(context: Context) {
         val dispatcher = if (interactive) sliderPreviewDispatcher else regionDispatcher
         return readOn(dispatcher, Bitmap::recycle) { signal ->
             val location = ArchiveLocation.fromPageId(page.id)
-            val thumbnail = if (location != null && !page.isArchiveEntryFile) {
+            val thumbnail = if (location != null && !page.isArchiveEntryFile && page.remoteBytes == null) {
                 archives.readImageWithHeader(location, page, signal, shareDirectory = forPage && !interactive) { prepared, input ->
                     decodeThumbnail(prepared, maxWidth, maxHeight, preview, forPage, signal) { options ->
                         BitmapFactory.decodeStream(input, null, options)
@@ -122,8 +127,14 @@ class LocalImages(context: Context) {
             } else {
                 readHeader(page, signal)?.let { prepared ->
                     val file = prepared.remoteFile
-                    val decodeFile = file?.let { { options: BitmapFactory.Options -> BitmapFactory.decodeFile(it.path, options) } }
-                    decodeThumbnail(prepared, maxWidth, maxHeight, preview, forPage, signal, decodeFile)
+                    val decodeWhole = when {
+                        file != null -> { options: BitmapFactory.Options -> BitmapFactory.decodeFile(file.path, options) }
+                        page.remoteBytes != null -> { options: BitmapFactory.Options ->
+                            BitmapFactory.decodeByteArray(page.remoteBytes, 0, page.remoteBytes.size, options)
+                        }
+                        else -> null
+                    }
+                    decodeThumbnail(prepared, maxWidth, maxHeight, preview, forPage, signal, decodeWhole)
                 }
             }
             thumbnail ?: throw IOException("无法预览图片“${page.name}”")
@@ -256,6 +267,7 @@ class LocalImages(context: Context) {
 
     private fun readHeader(page: ReaderPage, signal: CancellationSignal): ReaderPage? {
         signal.throwIfCanceled()
+        page.remoteBytes?.let { return readImageBytesHeader(it, page, signal) }
         page.remoteFile?.let { return readImageFileHeader(it, page, signal) }
         val bounds = openAsset(page.id.toUri(), signal).use { asset ->
             asset.createInputStream().buffered().use(::readImageBounds)
@@ -268,6 +280,10 @@ class LocalImages(context: Context) {
 
     private fun decodePage(page: ReaderPage, region: Rect, targetWidth: Int, signal: CancellationSignal): Bitmap {
         val options = bitmapOptions(page.width, region.height(), targetWidth)
+        page.remoteBytes?.let { bytes ->
+            signal.throwIfCanceled()
+            return decodeRegion(newRegionDecoder(bytes), page, region, options, signal)
+        }
         val location = ArchiveLocation.fromPageId(page.id)
         if (location != null && !page.isArchiveEntryFile) {
             val isWholePage = region.top == 0 && region.bottom == page.height
@@ -275,6 +291,12 @@ class LocalImages(context: Context) {
             if (isWholePage && fitsStreamDecode) {
                 return archives.readImage(location, page, signal) { input ->
                     BitmapFactory.decodeStream(input, null, options) ?: throw IOException("无法解码图片“${page.name}”")
+                }
+            }
+            if (page.isWebDav) {
+                // 离线 ZIP 的分块解码直接使用已保存的条目，避免再生成一份磁盘缓存。
+                return archives.readImage(location, page, signal) { input ->
+                    decodeRegion(newRegionDecoder(input), page, region, options, signal)
                 }
             }
             return archives.openImage(location, page, signal).use { descriptor ->
@@ -378,7 +400,17 @@ private fun decodeRegion(
     signal: CancellationSignal,
 ): Bitmap {
     signal.throwIfCanceled()
-    val decoder = newRegionDecoder(descriptor) ?: throw IOException("无法打开图片“${page.name}”")
+    return decodeRegion(newRegionDecoder(descriptor), page, region, options, signal)
+}
+
+private fun decodeRegion(
+    imageDecoder: BitmapRegionDecoder?,
+    page: ReaderPage,
+    region: Rect,
+    options: BitmapFactory.Options,
+    signal: CancellationSignal,
+): Bitmap {
+    val decoder = imageDecoder ?: throw IOException("无法打开图片“${page.name}”")
     try {
         signal.throwIfCanceled()
         val imageWasResized = decoder.width != page.width || decoder.height != page.height
@@ -388,6 +420,13 @@ private fun decodeRegion(
         decoder.recycle()
     }
 }
+
+@Suppress("DEPRECATION") // The single-argument decoder overload requires API 31.
+private fun newRegionDecoder(input: java.io.InputStream): BitmapRegionDecoder? =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) BitmapRegionDecoder.newInstance(input)
+    else BitmapRegionDecoder.newInstance(input, false)
+
+private fun newRegionDecoder(bytes: ByteArray): BitmapRegionDecoder? = newRegionDecoder(bytes.inputStream())
 
 @Suppress("DEPRECATION") // The single-argument decoder overload requires API 31.
 private fun newRegionDecoder(descriptor: ParcelFileDescriptor): BitmapRegionDecoder? =
@@ -405,6 +444,13 @@ internal data class ImageBounds(val width: Int, val height: Int, val isBaselineJ
 internal fun readImageFileHeader(file: File, page: ReaderPage, signal: CancellationSignal): ReaderPage? {
     signal.throwIfCanceled()
     val bounds = file.inputStream().buffered().use(::readImageBounds) ?: return null
+    signal.throwIfCanceled()
+    return page.copy(width = bounds.width, height = bounds.height, isBaselineJpeg = bounds.isBaselineJpeg)
+}
+
+internal fun readImageBytesHeader(bytes: ByteArray, page: ReaderPage, signal: CancellationSignal): ReaderPage? {
+    signal.throwIfCanceled()
+    val bounds = bytes.inputStream().buffered().use(::readImageBounds) ?: return null
     signal.throwIfCanceled()
     return page.copy(width = bounds.width, height = bounds.height, isBaselineJpeg = bounds.isBaselineJpeg)
 }

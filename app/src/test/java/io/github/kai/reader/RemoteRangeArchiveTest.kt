@@ -118,6 +118,23 @@ class RemoteRangeArchiveTest {
     }
 
     @Test
+    fun rangePageCanBeReadInMemoryWithoutAllocatingAFile() = runBlocking {
+        val expected = "manga page".toByteArray()
+        val endpoint = RangeEndpoint(
+            Asset(zip(listOf(Image("page.jpg", expected)))),
+            allocator = RemoteSpaceAllocator { _, _ -> error("Online pages must not allocate a file") },
+        )
+        val reader = RemoteRangeArchives(endpoint.transport)
+        val index = checkNotNull(reader.open(source, null))
+        val entry = index.entries.getValue("page.jpg")
+
+        val page = reader.readImage(source, null, index.version, "page.jpg", entry.version) {}
+
+        assertArrayEquals(expected, page)
+        assertTrue(endpoint.requests.all { it.request.header("Range") != null })
+    }
+
+    @Test
     fun preallocatedRangePageStillVerifiesContentAndDiscardsCorruption() = runBlocking {
         val page = "distinct image data".toByteArray()
         val archive = zip(listOf(Image("page.jpg", page, ZipEntry.STORED)))

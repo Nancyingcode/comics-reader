@@ -82,13 +82,13 @@ internal fun coverImageLoader(context: Context, images: LocalImages): ImageLoade
         Fetcher {
             val (page, width, height, chapterId, region, seekPreview, cacheKey) = request
             val cache = images.pageThumbnails
-            val generation = cache.generation.takeIf { chapterId != null && region == null }
+            val generation = cache.generation.takeIf { chapterId != null && region == null && !page.isWebDav }
             val cached = if (generation != null) cache.read(cacheKey) else null
             val bitmap = cached ?: if (chapterId == null) {
                 if (isRemoteCoverPlaceholder(page.id)) davSlots.withPermit { images.thumbnail(page, width, height) }
                 else images.thumbnail(page, width, height)
             } else if (seekPreview) {
-                seekSlot.withPermit { images.preview(chapterId, page, width, height, region, true) }
+                seekSlot.withPermit { images.preview(chapterId, page, width, height, region, interactive = true, online = true) }
             } else images.preview(chapterId, page, width, height, region, false)
             if (cached == null && generation != null) cache.remember(cacheKey, bitmap, generation)
             ImageFetchResult(bitmap.asImage(shareable = true), isSampled = true, dataSource = DataSource.DISK)

@@ -113,6 +113,8 @@ class MainActivity : ComponentActivity() {
                                 var showChapters by rememberSaveable { mutableStateOf(false) }
                                 ReaderScreen(
                                     chapter = chapter,
+                                    readingMode = if (!selected.isWebDav) null
+                                        else if (reader.readingOffline) "离线阅读" else "在线阅读",
                                     window = window,
                                     fitFullPageWhenImmersive = isPicoHeadset,
                                     readerInFront = !showChapters && reader.error == null,
@@ -125,6 +127,10 @@ class MainActivity : ComponentActivity() {
                                     onChapterList = { showChapters = true },
                                     onNextChapter = reader.nextChapterId?.let { { reader.openChapter(it, fromStart = true) } },
                                     onReloadChapter = { reader.reopenChapter(chapter.id) },
+                                    onSaveOffline = {
+                                        reader.closeReader()
+                                        reader.requestOfflineManager(chapter.id)
+                                    },
                                     onClose = reader::closeReader,
                                     appearance = appearance,
                                     appearanceError = display.error,
@@ -141,6 +147,7 @@ class MainActivity : ComponentActivity() {
                                             showChapters = false
                                             if (it.id != chapter.id) reader.openChapter(it.id)
                                         },
+                                        offlineOnly = selected.isWebDav && reader.readingOffline,
                                     )
                                 }
                             }
@@ -256,11 +263,15 @@ class MainActivity : ComponentActivity() {
                                 onDismissRequest = { reader.showError(null) },
                                 title = { Text("操作提示") }, text = { Text(message) },
                                 confirmButton = {
-                                    if (reader.canRetry) TextButton(reader::retryOperation) { Text("重试") }
+                                    if (reader.offlineChapterRequired != null) {
+                                        TextButton(reader::openOfflineManager) { Text("保存离线") }
+                                    } else if (reader.canRetry) TextButton(reader::retryOperation) { Text("重试") }
                                     else TextButton({ reader.showError(null) }) { Text("知道了") }
                                 },
                                 dismissButton = {
-                                    if (reader.canRetry) TextButton({ reader.showError(null) }) { Text("关闭") }
+                                    if (reader.canRetry || reader.offlineChapterRequired != null) {
+                                        TextButton({ reader.showError(null) }) { Text("关闭") }
+                                    }
                                 },
                             )
                         }

@@ -1,6 +1,7 @@
 package io.github.kai.reader
 
 import android.os.SystemClock
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -48,6 +49,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -109,6 +111,28 @@ internal fun BookScreen(
 ) {
     var requestedChapterId by rememberSaveable { mutableStateOf(book.lastChapterId) }
     var showChapters by rememberSaveable { mutableStateOf(false) }
+    var showOffline by rememberSaveable { mutableStateOf(false) }
+    var offlineSelection by rememberSaveable(stateSaver = listSaver<List<String>, String>(
+        save = { it },
+        restore = { it.toList() },
+    )) { mutableStateOf<List<String>>(emptyList()) }
+    val requestedOffline = reader.offlineRequest
+    LaunchedEffect(requestedOffline) {
+        if (requestedOffline != null && book.isWebDav) {
+            offlineSelection = listOf(requestedOffline)
+            showOffline = true
+            reader.consumeOfflineRequest()
+        }
+    }
+    if (showOffline && book.isWebDav) {
+        val close = {
+            showOffline = false
+            offlineSelection = emptyList()
+        }
+        BackHandler(onBack = close)
+        OfflineChaptersScreen(book, covers, reader, offlineSelection, { offlineSelection = it }, close)
+        return
+    }
     var retry by remember { mutableIntStateOf(0) }
     val result by key(requestedChapterId) {
         produceState<Result<ChapterPreview?>?>(null, book, retry) {
@@ -121,7 +145,7 @@ internal fun BookScreen(
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         chapterStates.SaveableStateProvider(chapter?.id.orEmpty()) {
             BookPreviewGrid(book, preview, reader, covers) { failed, retryWindow ->
-                BookOverview(book, covers, reader, onBack, onOrganize, onDelete)
+                BookOverview(book, covers, reader, onBack, onOrganize, onDelete, onOffline = { showOffline = true })
                 when {
                     result == null -> Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
@@ -137,7 +161,9 @@ internal fun BookScreen(
                                 TextButton(onClick = { showChapters = true }) { Text("章节") }
                             }
                         }
-                        if (!chapter.isIndexed || preview?.needsArchiveDownload == true) {
+                        if (book.isWebDav && preview.needsArchiveDownload) {
+                            MutedText("保存离线后可预览本章")
+                        } else if (!chapter.isIndexed || preview.needsArchiveDownload) {
                             Button(onClick = { reader.loadChapterPreview(book.id, chapter.id) }) {
                                 Text(if (!chapter.isIndexed) "加载本章预览" else "下载后预览")
                             }
@@ -155,9 +181,9 @@ internal fun BookScreen(
             onDismiss = { showChapters = false },
             onSelect = { requestedChapterId = it.id; showChapters = false },
             onRead = { showChapters = false; reader.openChapter(it.id) },
-            onOffline = {
+            onOffline = if (book.isWebDav) null else { chapter ->
                 showChapters = false
-                if (it.isOffline) reader.removeOffline(it.id) else reader.saveOffline(it.id)
+                if (chapter.isOffline) reader.removeOffline(chapter.id) else reader.saveOffline(chapter.id)
             },
         )
     }
@@ -171,6 +197,7 @@ private fun BookOverview(
     onBack: () -> Unit,
     onOrganize: () -> Unit,
     onDelete: () -> Unit,
+    onOffline: () -> Unit,
 ) {
     var showActions by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -210,8 +237,25 @@ private fun BookOverview(
             ReadingCaption(book)
         }
     }
+    if (book.isWebDav) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(onClick = { reader.resumeBook(book.id) }, modifier = Modifier.weight(1f)) {
+                Icon(painterResource(R.drawable.ic_dav_cloud), null, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("在线阅读")
+            }
+            OutlinedButton(onClick = onOffline, modifier = Modifier.weight(1f)) {
+                Icon(painterResource(R.drawable.ic_dav_download), null, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("保存离线")
+            }
+        }
+        MutedText("在线按页加载，不保存漫画页")
+    }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = { reader.resumeBook(book.id) }) { Text(if (book.lastReadAt == null) "开始阅读" else "继续阅读") }
+        if (!book.isWebDav) {
+            Button(onClick = { reader.resumeBook(book.id) }) { Text(if (book.lastReadAt == null) "开始阅读" else "继续阅读") }
+        }
         if (book.lastReadAt != null) TextButton(onClick = { reader.startBook(book.id) }) { Text("从头阅读") }
         OutlinedButton(onClick = { reader.setFavorite(book) }, enabled = !reader.editingLibrary) {
             Text(if (book.isFavorite) "取消收藏" else "收藏")
@@ -442,6 +486,7 @@ internal fun ChapterSheet(
     onSelect: (ChapterSummary) -> Unit,
     onRead: ((ChapterSummary) -> Unit)? = null,
     onOffline: ((ChapterSummary) -> Unit)? = null,
+    offlineOnly: Boolean = false,
 ) {
     val state = rememberLazyListState(initialFirstVisibleItemIndex = activeIndex.coerceIn(0, maxOf(0, book.chapterCount - 1)))
     val chapters = key(book) {
@@ -473,7 +518,7 @@ internal fun ChapterSheet(
                         chapter, chapter.id == activeId,
                         onRead?.let { { it(chapter) } },
                         onOffline?.takeIf { chapter.isRemote }?.let { { it(chapter) } },
-                        onClick = { onSelect(chapter) },
+                        onClick = { if (!offlineOnly || chapter.isOffline) onSelect(chapter) },
                     )
                     HorizontalDivider()
                 }

@@ -178,6 +178,17 @@ internal class RemoteContentStore(
         readRecord(File(directory, OFFLINE_INFO)) { it.readOfflineHeader(directory)?.id } == chapterId
     }
 
+    fun offlineSize(chapterId: String): Long? = synchronized(guard) {
+        val directory = currentOfflineDirectory(offlineDirectory(chapterId)) ?: return@synchronized null
+        val record = File(directory, OFFLINE_INFO)
+        val header = readRecord(record) { it.readOfflineHeader(directory) } ?: return@synchronized null
+        if (header.id != chapterId) return@synchronized null
+        val payload = header.archiveFile?.length() ?: (0 until header.pageCount).sumOf { index ->
+            File(directory, offlineImageName(index)).length().takeIf { it > 0 } ?: return@synchronized null
+        }
+        payload + record.length() + File(offlineDirectory(chapterId), CURRENT).length()
+    }
+
     fun offlineArchive(chapterId: String, expected: RemoteVersion?): RemoteFileLease? = synchronized(guard) {
         val directory = currentOfflineDirectory(offlineDirectory(chapterId)) ?: return@synchronized null
         val archive = readRecord(File(directory, OFFLINE_INFO)) { input ->
@@ -195,10 +206,13 @@ internal class RemoteContentStore(
             if (header.id != chapterId || header.archive != null) return@readRecord null
             // Derive file names from the original record position without keeping an entire chapter in memory.
             repeat(header.pageCount) { index ->
-                val entry = input.readOfflinePage(File(directory, offlineImageName(index)))
+                val entry = input.readOfflinePage(File(directory, offlineImageName(index))).asOfflineImage()
                 if (entry.id == requested.id) {
                     val actual = RemoteVersion.decode(entry.remoteVersion)
-                    val matchesVersion = expected == null || actual != null && expected.matches(actual)
+                    val sameSourceVersion = header.sourceVersion != null && header.sourceVersion == requested.remoteVersion
+                    val matchesEntry = entry.isArchiveEntryFile && (sameSourceVersion ||
+                        entry.archiveVersion != null && entry.archiveVersion == requested.archiveVersion)
+                    val matchesVersion = matchesEntry || expected == null || actual != null && expected.matches(actual)
                     return@readRecord entry.takeIf {
                         matchesVersion && entry.width > 0 && entry.height > 0 &&
                             checkNotNull(entry.remoteFile).hasSize(actual?.length)
@@ -223,7 +237,11 @@ internal class RemoteContentStore(
                 }
                 val entry = candidate.chapter.pages.find { it.id == page.id } ?: return@firstOrNull false
                 val actual = RemoteVersion.decode(entry.remoteVersion)
-                requested == null || actual != null && requested.matches(actual)
+                val sameSourceVersion = candidate.chapter.sourceVersion != null &&
+                    candidate.chapter.sourceVersion == page.remoteVersion
+                entry.isArchiveEntryFile && (sameSourceVersion ||
+                    entry.archiveVersion != null && entry.archiveVersion == page.archiveVersion) ||
+                    requested == null || actual != null && requested.matches(actual)
             }?.let { candidate ->
                 RemoteOfflineLease(candidate.directory, candidate.chapter, candidate.archive, pin(candidate.directory))
             }
@@ -276,7 +294,8 @@ internal class RemoteContentStore(
         val pages = buildList {
             repeat(header.pageCount) { index ->
                 val file = header.archiveFile ?: File(directory, offlineImageName(index))
-                val page = input.readOfflinePage(file)
+                val backed = input.readOfflinePage(file)
+                val page = if (header.archiveFile == null) backed.asOfflineImage() else backed
                 if (header.archiveFile == null && !file.hasSize(RemoteVersion.decode(page.remoteVersion)?.length)) {
                     return@readRecord null
                 }
@@ -286,6 +305,9 @@ internal class RemoteContentStore(
         }
         OfflineRecord(directory, LocalChapter(header.id, header.name, pages, header.sourceVersion), header.archive)
     }
+
+    private fun ReaderPage.asOfflineImage(): ReaderPage =
+        copy(isArchiveEntryFile = ArchiveLocation.fromPageId(id) != null)
 
     private fun pin(file: File): Closeable {
         pins[file] = (pins[file] ?: 0) + 1

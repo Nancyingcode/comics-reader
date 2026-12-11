@@ -107,6 +107,7 @@ private enum class PlaybackSheetMode { Start, Resume }
 @Composable
 internal fun ReaderScreen(
     chapter: LocalChapter,
+    readingMode: String?,
     window: Window,
     fitFullPageWhenImmersive: Boolean,
     readerInFront: Boolean,
@@ -119,6 +120,7 @@ internal fun ReaderScreen(
     onChapterList: () -> Unit,
     onNextChapter: (() -> Unit)?,
     onReloadChapter: () -> Unit,
+    onSaveOffline: () -> Unit,
     onClose: () -> Unit,
     appearance: ReaderAppearance,
     appearanceError: String?,
@@ -241,7 +243,7 @@ internal fun ReaderScreen(
                 }
             }
             ReaderHeader(
-                chapter.name, close, advanceChapter, enabled = controlsVisible,
+                chapter.name, readingMode, close, advanceChapter, enabled = controlsVisible,
                 modifier = Modifier.onSizeChanged { headerHeightPx = it.height }
                     .readerControlsMotion(controlsReveal.asState(), -ControlsTravel, controlsVisible),
             )
@@ -369,7 +371,8 @@ internal fun ReaderScreen(
                             Box(Modifier.fillMaxWidth().stripFrame(strip, fitImage = false), contentAlignment = Alignment.Center) {
                                 if (failure == null) CircularProgressIndicator() else {
                                     RegisterStripFrame(viewport.frames, index, null)
-                                    PageRetry(failure, onRetry = { failures.remove(source.id) }, onReload = reload)
+                                    PageRetry(failure, onRetry = { failures.remove(source.id) }, onReload = reload,
+                                        onSaveOffline = onSaveOffline)
                                 }
                             }
                         } else {
@@ -381,7 +384,7 @@ internal fun ReaderScreen(
                                 strip, displayWidth, images, previews[strip.page.id], recentStrips, filter,
                                 viewport, index,
                                 enhancement, if (canEnhance) visibleRows else null,
-                                allowInference = allowInference?.value == true, onReload = reload,
+                                allowInference = allowInference?.value == true, onReload = reload, onSaveOffline = onSaveOffline,
                             )
                         }
                     }
@@ -672,6 +675,7 @@ private class ReaderViewport(
 @Composable
 private fun ReaderHeader(
     name: String,
+    readingMode: String?,
     onClose: () -> Unit,
     onNextChapter: (() -> Unit)?,
     enabled: Boolean,
@@ -687,6 +691,9 @@ private fun ReaderHeader(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (readingMode != null) {
+                Text(readingMode, Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.labelMedium)
+            }
             if (onNextChapter != null) {
                 TextButton(onClick = onNextChapter, enabled = enabled) { Text("下一章", maxLines = 1) }
             }
@@ -800,6 +807,7 @@ private fun MangaStrip(
     visibleRows: IntRange?,
     allowInference: Boolean,
     onReload: () -> Unit,
+    onSaveOffline: () -> Unit,
 ) {
     var attempt by remember { mutableIntStateOf(0) }
     val cached = remember(strip, recentStrips) { if (strip.keepRecentBitmap) recentStrips.get(strip) else null }
@@ -849,25 +857,28 @@ private fun MangaStrip(
             else -> {
                 if (preview != null) MangaStripPreview(strip, preview, pageDescription, colorFilter)
                 if (displayed is StripImage.Failed) {
-                    PageRetry(displayed.failure, onRetry = { attempt++ }, onReload = onReload)
+                    PageRetry(displayed.failure, onRetry = { attempt++ }, onReload = onReload, onSaveOffline = onSaveOffline)
                 }
             }
         }
     }
 }
 
-private data class PageReadFailure(val message: String, val chapterChanged: Boolean)
+private data class PageReadFailure(val message: String, val chapterChanged: Boolean, val needsOffline: Boolean)
 
 private fun pageReadFailure(failure: Exception) = PageReadFailure(
     failure.localizedMessage ?: "无法读取此页。",
     chapterChanged = failure is RemoteContentChanged,
+    needsOffline = failure is RemoteOfflineRequired,
 )
 
 @Composable
-private fun PageRetry(failure: PageReadFailure, onRetry: () -> Unit, onReload: () -> Unit) {
+private fun PageRetry(failure: PageReadFailure, onRetry: () -> Unit, onReload: () -> Unit, onSaveOffline: () -> Unit) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(failure.message, color = MaterialTheme.colorScheme.onSurface)
-        if (failure.chapterChanged) {
+        if (failure.needsOffline) {
+            TextButton(onClick = onSaveOffline) { Text("保存离线") }
+        } else if (failure.chapterChanged) {
             TextButton(onClick = onReload) { Text("重新打开章节") }
         } else {
             TextButton(onClick = onRetry) { Text("重试此页") }

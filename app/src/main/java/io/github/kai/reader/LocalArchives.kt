@@ -51,6 +51,28 @@ internal class LocalArchives(private val resolver: ContentResolver, cacheDir: Fi
     fun prepareFile(file: File, pages: List<ReaderPage>, signal: CancellationSignal): List<ReaderPage> =
         useFileZip(file, signal) { zip -> preparePages(zip, pages, signal) }
 
+    fun copyOfflinePages(
+        archive: File,
+        pages: List<ReaderPage>,
+        part: File,
+        space: RemoteSpaceAllocator,
+        signal: CancellationSignal,
+    ): List<ReaderPage> = useFileZip(archive, signal) { zip ->
+        pages.mapIndexed { index, page ->
+            val location = checkNotNull(ArchiveLocation.fromPageId(page.id))
+            val entry = zip.pageEntry(location, page)
+            val file = File(part, RemoteContentStore.offlineImageName(index))
+            val writes = RemoteWriteFailures("可用空间不足，无法保存离线章节。")
+            val output = writes.handle { file.outputStream() }
+            writes.protect(output).buffered().use { target ->
+                writes.handle { output.allocateRemoteBytes(space, entry.size) }
+                zip.readEntry(entry, signal) { input -> copyComplete(input, target, signal, entry.size, entry.crc) }
+            }
+            validateOfflineImage(file, page, signal)
+            page.copy(remoteVersion = RemoteVersion(length = entry.size).encode())
+        }
+    }
+
     fun readHeader(location: ArchiveLocation, page: ReaderPage, signal: CancellationSignal): ReaderPage? =
         usePageZip(location, page, signal) { zip -> readHeader(zip, location, page, signal) }
 
