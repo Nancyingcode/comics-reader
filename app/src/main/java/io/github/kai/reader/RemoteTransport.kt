@@ -38,7 +38,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 
-data class RemoteDownloadProgress(val downloadedBytes: Long, val totalBytes: Long?)
+data class RemoteDownloadProgress(val downloadedBytes: Long, val totalBytes: Long?, val isByteProgress: Boolean = true)
 
 internal data class RemoteLocation(val url: HttpUrl, val accountId: String? = null) {
     val id: String get() = "$PREFIX${accountId.orEmpty()}:${url.toString().encodeRemoteField()}"
@@ -250,6 +250,31 @@ internal class RemoteTransport(
         cached: RemoteFileInfo?,
         expected: RemoteVersion?,
         onProgress: (RemoteDownloadProgress) -> Unit,
+    ): RemoteFileInfo? = transfer(location, account, cached, expected, discard = { target.delete() }) { input, total, check ->
+        saveBody(input, target, total, spaceAllocator, check, onProgress)
+    }
+
+    suspend fun readImage(
+        location: RemoteLocation,
+        account: RemoteAccount?,
+        expected: RemoteVersion?,
+        onProgress: (RemoteDownloadProgress) -> Unit,
+    ): Pair<ByteArray, RemoteVersion> {
+        var bytes = ByteArray(0)
+        val info = transfer(location, account, cached = null, expected) { input, total, check ->
+            val output = RemoteImageBuffer(total)
+            copyRemoteBody(input, output, total, check, onProgress).also { bytes = output.bytes() }
+        }
+        return bytes to checkNotNull(info).version
+    }
+
+    private suspend fun transfer(
+        location: RemoteLocation,
+        account: RemoteAccount?,
+        cached: RemoteFileInfo?,
+        expected: RemoteVersion?,
+        discard: (() -> Unit)? = null,
+        copyBody: (InputStream, Long?, () -> Unit) -> Pair<Long, String>,
     ): RemoteFileInfo? {
         val context = currentCoroutineContext()
         val candidate = cached?.takeIf { file ->
@@ -266,7 +291,7 @@ internal class RemoteTransport(
             if (expected?.etag?.startsWith('"') == true) builder.header("If-Match", expected.etag)
             else if (expected?.modified != null) builder.header("If-Unmodified-Since", expected.modified)
             builder
-        }, discard = { target.delete() }) { response ->
+        }, discard = discard) { response ->
             val effectiveUrlKey = remoteDigest(response.request.url.toString())
             if (response.code == 304) {
                 val hasConditionalHeader = response.request.header("If-None-Match") != null ||
@@ -294,7 +319,7 @@ internal class RemoteTransport(
             val usedDate = response.request.header("If-Unmodified-Since") != null
             if (expected?.etag != null && responseVersion.etag == null && !usedMatch && !usedDate) throw RemoteContentChanged()
             val totalBytes = responseVersion.length ?: expected?.length
-            val (bytes, hash) = saveBody(body.byteStream(), target, totalBytes, spaceAllocator, context::ensureActive, onProgress)
+            val (bytes, hash) = copyBody(body.byteStream(), totalBytes, context::ensureActive)
             val actual = RemoteVersion(
                 etag = responseVersion.etag ?: expected?.etag?.takeIf { usedMatch },
                 modified = responseVersion.modified ?: expected?.modified?.takeIf { usedMatch || usedDate },
@@ -591,42 +616,82 @@ private fun saveBody(
     onProgress: (RemoteDownloadProgress) -> Unit,
 ): Pair<Long, String> {
     val writes = RemoteWriteFailures("可用空间不足，无法下载远程文件。", "无法写入正在下载的远程文件。")
+    val stream = writes.handle { target.outputStream() }
+    return writes.protect(stream).use { output ->
+        checkCancellation()
+        writes.handle { stream.allocateRemoteBytes(allocator, expectedBytes) }
+        checkCancellation()
+        val buffered = output.buffered()
+        copyRemoteBody(input, buffered, expectedBytes, checkCancellation, onProgress).also { buffered.flush() }
+    }
+}
+
+private fun copyRemoteBody(
+    input: InputStream,
+    output: OutputStream,
+    expectedBytes: Long?,
+    checkCancellation: () -> Unit,
+    onProgress: (RemoteDownloadProgress) -> Unit,
+): Pair<Long, String> {
     val sha = MessageDigest.getInstance("SHA-256")
     var transferred = 0L
     var lastProgress = System.nanoTime()
     onProgress(RemoteDownloadProgress(0, expectedBytes))
-    val stream = writes.handle { target.outputStream() }
-    writes.protect(stream).use { checkedOutput ->
+    val buffer = ByteArray(64 * 1024)
+    while (true) {
         checkCancellation()
-        writes.handle { stream.allocateRemoteBytes(allocator, expectedBytes) }
-        checkCancellation()
-        val output = checkedOutput.buffered()
-        val buffer = ByteArray(64 * 1024)
-        while (true) {
-            checkCancellation()
-            val count = try {
-                input.read(buffer)
-            } catch (failure: IOException) {
-                throw RemoteUnavailable(failure)
-            }
-            if (count < 0) break
-            transferred += count
-            if (expectedBytes != null && transferred > expectedBytes) throw ProtocolException("远程文件的长度与声明不符。")
-            sha.update(buffer, 0, count)
-            output.write(buffer, 0, count)
-            val now = System.nanoTime()
-            if (now - lastProgress >= TimeUnit.MILLISECONDS.toNanos(80)) {
-                onProgress(RemoteDownloadProgress(transferred, expectedBytes))
-                lastProgress = now
-            }
+        val count = try {
+            input.read(buffer)
+        } catch (failure: IOException) {
+            throw RemoteUnavailable(failure)
         }
-        output.flush()
+        if (count < 0) break
+        transferred += count
+        if (expectedBytes != null && transferred > expectedBytes) throw ProtocolException("远程文件的长度与声明不符。")
+        sha.update(buffer, 0, count)
+        output.write(buffer, 0, count)
+        val now = System.nanoTime()
+        if (now - lastProgress >= TimeUnit.MILLISECONDS.toNanos(80)) {
+            onProgress(RemoteDownloadProgress(transferred, expectedBytes))
+            lastProgress = now
+        }
     }
     if (transferred == 0L || expectedBytes != null && transferred != expectedBytes) {
         throw IOException("远程文件未下载完整，请重试。")
     }
     onProgress(RemoteDownloadProgress(transferred, expectedBytes ?: transferred))
     return transferred to sha.digest().remoteHex()
+}
+
+// 在线解码需要保留压缩字节供分块读取，限制单页和未知长度的响应以控制堆占用。
+internal class RemoteImageBuffer(expectedBytes: Long?) : OutputStream() {
+    private val limit = 32 * 1024 * 1024
+    private var count = 0
+    private var buffer: ByteArray
+
+    init {
+        if (expectedBytes != null && expectedBytes > limit) throw RemoteImageTooLarge()
+        buffer = ByteArray(expectedBytes?.toInt() ?: 64 * 1024)
+    }
+
+    override fun write(value: Int) {
+        reserve(1)
+        buffer[count++] = value.toByte()
+    }
+
+    override fun write(bytes: ByteArray, offset: Int, length: Int) {
+        reserve(length)
+        bytes.copyInto(buffer, count, offset, offset + length)
+        count += length
+    }
+
+    private fun reserve(length: Int) {
+        if (length > limit - count) throw RemoteImageTooLarge()
+        val needed = count + length
+        if (needed > buffer.size) buffer = buffer.copyOf(maxOf(needed, minOf(limit, buffer.size * 2)))
+    }
+
+    fun bytes(): ByteArray = if (count == buffer.size) buffer else buffer.copyOf(count)
 }
 
 internal class RemoteWriteFailures(

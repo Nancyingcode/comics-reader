@@ -41,6 +41,14 @@ internal class RemoteRangeArchives(private val transport: RemoteTransport) {
             null
         }
 
+    fun estimateOfflinePages(location: RemoteLocation, version: RemoteVersion, pages: List<ReaderPage>): Long? {
+        val index = synchronized(guard) { indexes[IndexKey(location.id, version)] } ?: return null
+        return pages.sumOf { page ->
+            val path = ArchiveLocation.fromPageId(page.id)?.path ?: return null
+            index.entries[path]?.expandedSize ?: return null
+        }.takeIf { it > 0 }
+    }
+
     suspend fun extract(
         location: RemoteLocation,
         account: RemoteAccount?,
@@ -49,15 +57,53 @@ internal class RemoteRangeArchives(private val transport: RemoteTransport) {
         entryVersion: String?,
         target: File,
         onProgress: (RemoteDownloadProgress) -> Unit,
+    ): RemoteFileInfo = extract(location, account, expected, path, entryVersion, onProgress, discard = { target.delete() }) { size, copy ->
+        val writes = RemoteWriteFailures("可用空间不足，无法暂存远程漫画页。")
+        val stream = writes.handle { target.outputStream() }
+        writes.protect(stream).use { checkedOutput ->
+            writes.handle { stream.allocateRemoteBytes(transport.spaceAllocator, size) }
+            val output = checkedOutput.buffered()
+            copy(output)
+            output.flush()
+        }
+    }
+
+    suspend fun readImage(
+        location: RemoteLocation,
+        account: RemoteAccount?,
+        expected: RemoteVersion,
+        path: String,
+        entryVersion: String?,
+        onProgress: (RemoteDownloadProgress) -> Unit,
+    ): ByteArray {
+        var bytes = ByteArray(0)
+        extract(location, account, expected, path, entryVersion, onProgress) { size, copy ->
+            val output = RemoteImageBuffer(size)
+            copy(output)
+            bytes = output.bytes()
+        }
+        return bytes
+    }
+
+    private suspend fun extract(
+        location: RemoteLocation,
+        account: RemoteAccount?,
+        expected: RemoteVersion,
+        path: String,
+        entryVersion: String?,
+        onProgress: (RemoteDownloadProgress) -> Unit,
+        discard: (() -> Unit)? = null,
+        write: (Long, (OutputStream) -> Unit) -> Unit,
     ): RemoteFileInfo {
         try {
             val index = index(location, account, expected)
             val entry = index.entries[path] ?: throw RemoteContentChanged()
             if (entryVersion != null && entryVersion != entry.version) throw RemoteContentChanged()
-            return extractEntry(index, account, entry, target, onProgress)
+            return extractEntry(index, account, entry, onProgress, discard, write)
         } catch (_: RemoteRangeUnsupported) {
             // 有些服务只支持后缀请求。当前页表已固定，下一次打开时才走整包读取。
             rememberUnsupported(IndexKey(location.id, expected))
+            if (location.isWebDav) throw RemoteOfflineRequired()
             throw RemoteContentChanged()
         }
     }
@@ -141,8 +187,9 @@ internal class RemoteRangeArchives(private val transport: RemoteTransport) {
         index: RemoteRangeIndex,
         account: RemoteAccount?,
         entry: ZipRangeEntry,
-        target: File,
         onProgress: (RemoteDownloadProgress) -> Unit,
+        discard: (() -> Unit)?,
+        write: (Long, (OutputStream) -> Unit) -> Unit,
     ): RemoteFileInfo {
         val context = currentCoroutineContext()
         val header = transport.archiveRange(index.location, account, entry.offset, LOCAL_HEADER_SIZE, index.version) {
@@ -164,27 +211,21 @@ internal class RemoteRangeArchives(private val transport: RemoteTransport) {
         val dataStart = entry.offset + LOCAL_HEADER_SIZE
         val transferLength = entry.name.size + extraLength + entry.compressedSize
         if (transferLength > index.directoryStart - dataStart) throw invalidEntry()
-        val writes = RemoteWriteFailures("可用空间不足，无法暂存远程漫画页。")
-
         val version = transport.archiveRange(
-            index.location, account, dataStart, transferLength, index.version, discard = { target.delete() },
+            index.location, account, dataStart, transferLength, index.version, discard = discard,
         ) { input ->
             if (!input.readRangeBytes(entry.name.size).contentEquals(entry.name)) throw invalidEntry()
             input.readRangeBytes(extraLength)
             val checks = EntryChecks(entry, onProgress, context::ensureActive)
-            val stream = writes.handle { target.outputStream() }
-            writes.protect(stream).use { checkedOutput ->
+            context.ensureActive()
+            write(entry.expandedSize) { output ->
                 context.ensureActive()
-                writes.handle { stream.allocateRemoteBytes(transport.spaceAllocator, entry.expandedSize) }
-                context.ensureActive()
-                val output = checkedOutput.buffered()
                 checks.start()
                 when (entry.method) {
                     ZipEntry.STORED -> checks.copyStored(input, output)
                     ZipEntry.DEFLATED -> checks.copyDeflated(input, output)
                     else -> error("Unexpected ZIP compression method")
                 }
-                output.flush()
             }
             checks.complete()
         }

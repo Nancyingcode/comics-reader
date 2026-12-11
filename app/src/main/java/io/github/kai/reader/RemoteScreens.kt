@@ -243,7 +243,7 @@ private fun WebDavContents(
         }
         Button(onClick = { onImport(null) }, enabled = imageCount > 0 || foldersAndArchives.isNotEmpty(),
             modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
-            Text("导入此目录")
+            Text("将此目录加入书库")
         }
     }
 }
@@ -275,7 +275,7 @@ private fun WebDavEntryRow(
     }
 }
 
-private fun formatBytes(bytes: Long): String = when {
+internal fun formatBytes(bytes: Long): String = when {
     bytes >= 1_048_576 -> String.format(Locale.ROOT, "%.2f MiB", bytes / 1_048_576.0)
     bytes >= 1024 -> String.format(Locale.ROOT, "%.1f KiB", bytes / 1024.0)
     else -> "$bytes B"
@@ -294,7 +294,8 @@ internal fun OperationScreen(operation: LibraryOperation?, onCancel: (() -> Unit
                 if (total != null && total > 0L) {
                     val fraction = (bytes.toDouble() / total).coerceIn(0.0, 1.0)
                     LinearProgressIndicator(progress = { fraction.toFloat() }, modifier = Modifier.fillMaxWidth())
-                    Text("${(fraction * 100).toInt()}% · ${formatBytes(bytes)} / ${formatBytes(total)}")
+                    val percent = "${(fraction * 100).toInt()}%"
+                    Text(if (progress.isByteProgress) "$percent · ${formatBytes(bytes)} / ${formatBytes(total)}" else percent)
                 } else {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                     Text("已下载 ${formatBytes(bytes)}")

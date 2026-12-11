@@ -75,11 +75,14 @@ class RemoteCacheContractTest {
         val backingFile = checkNotNull(reader.chapter.pages.single().remoteFile)
 
         reader.use {
+            assertEquals(reader.directory.listFiles().orEmpty().sumOf(File::length) +
+                File(reader.directory.parentFile, "latest").length(), store.offlineSize(chapter.id))
             store.clearCache()
             checkNotNull(store.offlineChapter(chapter.id)).close()
             assertEquals("saved image", backingFile.readText())
 
             store.deleteOffline(chapter.id)
+            assertNull(store.offlineSize(chapter.id))
             assertNull(store.offlineChapter(chapter.id))
             assertEquals("saved image", backingFile.readText())
         }

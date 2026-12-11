@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import android.util.Log
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -15,6 +16,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 internal data class LibraryOperation(val label: String, val progress: RemoteDownloadProgress? = null)
@@ -46,6 +48,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private var migratingHistory by mutableStateOf(true)
 
     val activeChapter: LocalChapter? get() = session?.opened?.chapter
+    internal val readingOffline: Boolean get() = session?.opened?.isOffline == true
     internal val chapterPosition: Int get() = session?.opened?.chapterPosition ?: 0
     internal val nextChapterId: String? get() = session?.opened?.nextChapterId
     val sessionId: Long get() = session?.id ?: 0L
@@ -68,6 +71,12 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     internal var webDavBrowser by mutableStateOf<WebDavBrowser?>(null)
         private set
     var error by mutableStateOf<String?>(null)
+        private set
+    internal var offlineChapterRequired by mutableStateOf<String?>(null)
+        private set
+    internal var offlineRequest by mutableStateOf<String?>(null)
+        private set
+    internal var offlineRevision by mutableIntStateOf(0)
         private set
 
     init {
@@ -264,17 +273,42 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     internal fun saveOffline(chapterId: String) {
+        saveOffline(listOf(chapterId))
+    }
+
+    internal fun saveOffline(chapterIds: List<String>) {
         val bookId = selectedBook?.id ?: return
         navigate("正在保存离线章节…", retriable = true) { progress ->
-            library.saveOffline(bookId, chapterId, progress)
-            reloadSelectedBook(bookId)
+            try {
+                chapterIds.forEachIndexed { index, chapterId ->
+                    library.saveOffline(bookId, chapterId) { value ->
+                        if (chapterIds.size == 1) progress(value)
+                        else {
+                            val fraction = value.totalBytes?.takeIf { it > 0 }
+                                ?.let { (value.downloadedBytes.toDouble() / it).coerceIn(0.0, 1.0) } ?: 0.0
+                            progress(RemoteDownloadProgress(
+                                (index * 100L) + (fraction * 100).toLong(), chapterIds.size * 100L,
+                                isByteProgress = false,
+                            ))
+                        }
+                    }
+                }
+            } finally {
+                offlineRevision++
+                if (currentCoroutineContext().isActive) reloadSelectedBook(bookId)
+            }
         }
     }
 
     internal fun removeOffline(chapterId: String) {
         val bookId = selectedBook?.id ?: return
         navigate("正在删除离线章节…", retriable = true) {
-            library.removeOffline(bookId, chapterId)
+            try {
+                library.removeOffline(bookId, chapterId)
+            } finally {
+                // 离线文件的变化不会触发 Room 书库更新，界面需要重新读取占用。
+                offlineRevision++
+            }
             reloadSelectedBook(bookId)
         }
     }
@@ -290,6 +324,21 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
 
     internal suspend fun previewChapters(book: BookSummary, start: Int, end: Int) =
         library.chapterWindow(book, start, end)
+
+    internal suspend fun offlineChapters(book: BookSummary) = library.offlineChapters(book)
+
+    internal fun openOfflineManager() {
+        offlineChapterRequired?.let(::requestOfflineManager)
+        showError(null)
+    }
+
+    internal fun requestOfflineManager(chapterId: String) {
+        offlineRequest = chapterId
+    }
+
+    internal fun consumeOfflineRequest() {
+        offlineRequest = null
+    }
 
     internal suspend fun previewPages(bookId: String, chapterId: String, start: Int, end: Int) =
         library.pageWindow(bookId, chapterId, start, end)
@@ -315,7 +364,13 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
 
     fun openChapter(chapterId: String, fromStart: Boolean = false) {
         val bookId = selectedBook?.id ?: return
-        openReading(bookId, chapterId, if (fromStart) ChapterStart.Beginning else ChapterStart.Resume)
+        val mode = if (selectedBook?.isWebDav == true && readingOffline) RemoteReadMode.Offline else RemoteReadMode.Default
+        openReading(bookId, chapterId, if (fromStart) ChapterStart.Beginning else ChapterStart.Resume, mode)
+    }
+
+    internal fun readOffline(chapterId: String) {
+        val bookId = selectedBook?.id ?: return
+        openReading(bookId, chapterId, ChapterStart.Resume, RemoteReadMode.Offline)
     }
 
     internal fun openPage(bookId: String, chapterId: String, pageKey: String) {
@@ -333,14 +388,20 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
 
     internal fun reopenChapter(chapterId: String) {
         val bookId = selectedBook?.id ?: return
-        openReading(bookId, chapterId, ChapterStart.Resume, forceOnline = true)
+        val mode = if (selectedBook?.isWebDav == true && readingOffline) RemoteReadMode.Offline else RemoteReadMode.Online
+        openReading(bookId, chapterId, ChapterStart.Resume, mode)
     }
 
-    private fun openReading(bookId: String, chapterId: String?, start: ChapterStart, forceOnline: Boolean = false) {
+    private fun openReading(bookId: String, chapterId: String?, start: ChapterStart, mode: RemoteReadMode = RemoteReadMode.Default) {
         val book = selectedBook?.takeIf { it.id == bookId } ?: books.firstOrNull { it.id == bookId }
         val isRemote = book?.isRemote == true
         navigate(label = "正在打开章节…", retriable = isRemote) { progress ->
-            val opened = library.openChapter(bookId, chapterId, start, forceOnline, progress)
+            val opened = try {
+                library.openChapter(bookId, chapterId, start, mode, progress)
+            } catch (failure: OfflineChapterRequired) {
+                selectedBook = book ?: requireBook(bookId)
+                throw failure
+            }
             try {
                 currentCoroutineContext().ensureActive()
             } catch (cancelled: CancellationException) {
@@ -370,6 +431,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         navigationAttempt = attempt
         retryRequest = null
         operation = LibraryOperation(request.label)
+        offlineChapterRequired = null
         error = null
         navigationJob = viewModelScope.launch {
             val progress = MutableStateFlow<RemoteDownloadProgress?>(null)
@@ -384,7 +446,8 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                 throw cancelled
             } catch (failure: Exception) {
                 ensureActive()
-                offerRetry(request)
+                offlineChapterRequired = (failure as? OfflineChapterRequired)?.chapterId
+                if (offlineChapterRequired == null) offerRetry(request)
                 showError(libraryErrorMessage(failure))
             } finally {
                 observer.cancel()
@@ -456,6 +519,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun showError(message: String?) {
+        if (message == null) offlineChapterRequired = null
         error = message
     }
 

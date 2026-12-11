@@ -32,6 +32,7 @@ internal class OpenedChapter(
     private val remote: RemoteOpenedChapter?,
 ) {
     private val pagesById = pages.associateBy { it.image.id }
+    val isOffline: Boolean get() = remote?.isOffline == true
 
     fun page(pageId: String): LibraryPage? = pagesById[pageId]
 
@@ -45,6 +46,10 @@ internal sealed interface ChapterStart {
 }
 
 internal data class ChapterPreview(val chapter: ChapterSummary, val needsArchiveDownload: Boolean)
+
+internal class OfflineChapterRequired(val chapterId: String, cause: RemoteOfflineRequired) : IOException(cause.message, cause)
+
+internal data class OfflineChapter(val chapter: ChapterSummary, val savedBytes: Long?, val estimatedBytes: Long?)
 
 internal class LibraryRepository private constructor(context: Context) {
     val images = LocalImages(context)
@@ -178,6 +183,24 @@ internal class LibraryRepository private constructor(context: Context) {
     suspend fun chapterWindow(book: BookSummary, start: Int, end: Int): List<ChapterSummary> =
         dao.chapterWindow(book.id, start, end).map { it.summary(book.isRemote) }
 
+    suspend fun offlineChapters(book: BookSummary): List<OfflineChapter> {
+        val rows = dao.chapterWindow(book.id, 0, book.chapterCount)
+        val sizes = remote.offlineSizes(rows.map(ChapterSummaryRow::id))
+        return rows.map { row ->
+            val saved = sizes[row.id]
+            val archive = ArchiveLocation.fromChapterId(row.id)
+            val estimate = when {
+                saved != null -> null
+                archive?.path == "" -> RemoteVersion.decode(row.sourceVersion)?.length?.takeIf { it > 0 }
+                row.pageCount == 0 -> null
+                else -> remote.estimateOfflinePages(
+                    LocalChapter(row.id, row.name, dao.pages(book.id, row.id).map { it.image.readerPage() }, row.sourceVersion),
+                )
+            }
+            OfflineChapter(row.summary(isRemote = true, isOffline = saved != null), saved, estimate)
+        }
+    }
+
     suspend fun chapterPreview(book: BookSummary, chapterId: String?): ChapterPreview? {
         val selected = chapterId?.let { dao.chapterSummary(book.id, it) }
         val row = selected ?: dao.chapterWindow(book.id, 0, 1).firstOrNull() ?: return null
@@ -219,12 +242,18 @@ internal class LibraryRepository private constructor(context: Context) {
         bookId: String,
         chapterId: String?,
         start: ChapterStart,
-        forceOnline: Boolean = false,
+        mode: RemoteReadMode = RemoteReadMode.Default,
         onProgress: (RemoteDownloadProgress) -> Unit = {},
     ): OpenedChapter {
         val indexed = chapterIndex(bookId, chapterId, startAtFirst = start == ChapterStart.Beginning)
         val source = indexed.readerChapter()
-        val remoteChapter = if (indexed.isRemote) remote.openChapter(source, onProgress, forceOnline) else null
+        val isWebDav = RemoteLocation.fromId(indexed.book.sourceUri)?.isWebDav == true
+        val readMode = if (isWebDav && mode == RemoteReadMode.Default) RemoteReadMode.Online else mode
+        val remoteChapter = try {
+            if (indexed.isRemote) remote.openChapter(source, onProgress, readMode) else null
+        } catch (failure: RemoteOfflineRequired) {
+            throw OfflineChapterRequired(source.id, failure)
+        }
         try {
             val chapter = remoteChapter?.chapter ?: images.prepare(source)
             val pages = indexedPages(indexed.chapter, chapter.pages)
@@ -242,19 +271,22 @@ internal class LibraryRepository private constructor(context: Context) {
                     if (currentBook?.indexedAt != indexed.book.indexedAt || currentChapter == null) {
                         throw IOException("漫画索引已更新，请重新打开章节。")
                     }
-                    val canUsePreparedIndex = remoteChapter?.isOffline != true ||
-                        canUpdateFromOffline(indexed.chapter.sourceVersion, prepared.sourceVersion)
+                    val keepOnlineIndex = isWebDav && remoteChapter?.isOffline == true && indexed.chapter.pageCount > 0
+                    val canUsePreparedIndex = !keepOnlineIndex && (remoteChapter?.isOffline != true ||
+                        canUpdateFromOffline(indexed.chapter.sourceVersion, prepared.sourceVersion))
                     if (canUsePreparedIndex && currentChapter.canUpdateFrom(indexed.chapter, prepared)) {
                         updatePreparedPages(currentBook, currentChapter, preparedPages, prepared.sourceVersion)
                     }
                     checkNotNull(bookSummary(bookId)) to dao.chapterIdAt(bookId, currentChapter.position + 1)
                 }
             }
+            val next = nextChapterId?.takeIf { !isWebDav || remoteChapter?.isOffline != true || remote.hasOfflineSnapshot(it) }
             return OpenedChapter(
-                book, prepared, indexed.chapter.position, nextChapterId, anchor, start, preparedPages, remoteChapter,
+                book, prepared, indexed.chapter.position, next, anchor, start, preparedPages, remoteChapter,
             ).also { currentCoroutineContext().ensureActive() }
         } catch (failure: Throwable) {
             remoteChapter?.close()
+            if (failure is RemoteOfflineRequired) throw OfflineChapterRequired(source.id, failure)
             throw failure
         }
     }
@@ -267,7 +299,12 @@ internal class LibraryRepository private constructor(context: Context) {
         }
         if (RemoteLocation.fromId(book.sourceUri) == null) return
         val source = LocalChapter(chapter.id, chapter.name, emptyList(), chapter.sourceVersion)
-        remote.openChapter(source, onProgress, prepareArchivePages = false).use { opened ->
+        val openedChapter = try {
+            remote.openChapter(source, onProgress, prepareArchivePages = false)
+        } catch (failure: RemoteOfflineRequired) {
+            throw OfflineChapterRequired(chapterId, failure)
+        }
+        openedChapter.use { opened ->
             val prepared = opened.chapter
             writes.withLock {
                 database.withTransaction {
@@ -307,6 +344,7 @@ internal class LibraryRepository private constructor(context: Context) {
         offlineChanges.withLock {
             val indexed = chapterIndex(bookId, chapterId)
             if (!indexed.isRemote) return@withLock
+            if (RemoteLocation.fromId(indexed.book.sourceUri)?.isWebDav == true && remote.hasOffline(chapterId)) return@withLock
             val saved = remote.saveOffline(indexed.readerChapter(), onProgress)
             val pages = indexedPages(indexed.chapter, saved.pages)
             writes.withLock {
@@ -451,6 +489,12 @@ internal class LibraryRepository private constructor(context: Context) {
     private suspend fun rebuildChapters(index: IndexedBook, bookId: String, previous: LibraryBook?): List<IndexedChapter> {
         val canReuseRemoteIndex = previous != null && RemoteLocation.fromId(index.sourceUri) != null
         val previousChapters = if (canReuseRemoteIndex) dao.chapters(bookId).associateBy(LibraryChapter::id) else emptyMap()
+        val archiveWithoutPageTable = index.isArchive && isRemoteCoverPlaceholder(index.cover.id) &&
+            index.chapters.singleOrNull()?.pages?.isEmpty() == true
+        if (archiveWithoutPageTable && previousChapters.values.any { it.pageCount > 0 }) {
+            // 服务器暂时不能提供分段索引时，保留旧章节标识，已保存的章节和书签仍可定位。
+            return previousChapters.values.map { IndexedChapter(it, dao.pages(bookId, it.id)) }
+        }
         val currentChapters = index.chapters.mapIndexed { position, source ->
             val chapter = LibraryChapter(
                 bookId, source.id, chapterSourceKey(source.id), source.name, position, source.pages.size, source.sourceVersion,
