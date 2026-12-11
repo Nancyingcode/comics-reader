@@ -5,12 +5,14 @@ import android.net.Uri
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -20,6 +22,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 internal data class LibraryOperation(val label: String, val progress: RemoteDownloadProgress? = null)
+
+internal data class ReaderChapterEdge(
+    val chapterId: String,
+    val failure: String? = null,
+    val needsOffline: Boolean = false,
+)
 
 internal data class WebDavBrowser(
     val path: String,
@@ -48,9 +56,15 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private var migratingHistory by mutableStateOf(true)
 
     val activeChapter: LocalChapter? get() = session?.opened?.chapter
+    internal val readingChapters: List<OpenedChapter> get() = session?.chapters.orEmpty()
     internal val readingOffline: Boolean get() = session?.opened?.isOffline == true
     internal val chapterPosition: Int get() = session?.opened?.chapterPosition ?: 0
-    internal val nextChapterId: String? get() = session?.opened?.nextChapterId
+    internal val previousChapterEdge: ReaderChapterEdge? get() = session?.let {
+        it.edge(it.chapters.first().previousChapterId)
+    }
+    internal val nextChapterEdge: ReaderChapterEdge? get() = session?.let {
+        it.edge(it.chapters.last().nextChapterId)
+    }
     val sessionId: Long get() = session?.id ?: 0L
     val libraryLoading: Boolean get() = waitingForBooks || migratingHistory
     val loading: Boolean get() = operation != null
@@ -321,8 +335,10 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    internal suspend fun previewChapter(book: BookSummary, chapterId: String?) =
-        library.chapterPreview(book, chapterId)
+    internal suspend fun previewChapterSummaries(book: BookSummary) = library.previewChapterSummaries(book)
+
+    internal suspend fun canPreviewChapter(book: BookSummary, chapter: ChapterSummary) =
+        library.canPreviewChapter(book, chapter)
 
     internal suspend fun previewChapters(book: BookSummary, start: Int, end: Int) =
         library.chapterWindow(book, start, end)
@@ -330,7 +346,9 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     internal suspend fun offlineChapters(book: BookSummary) = library.offlineChapters(book)
 
     internal fun openOfflineManager() {
-        offlineChapterRequired?.let(::requestOfflineManager)
+        val chapterId = offlineChapterRequired ?: return
+        closeReader()
+        requestOfflineManager(chapterId)
         showError(null)
     }
 
@@ -364,10 +382,62 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         if (selectedBook?.id == bookId) selectedBook = book
     }
 
-    fun openChapter(chapterId: String, fromStart: Boolean = false) {
+    fun openChapter(chapterId: String) {
         val bookId = selectedBook?.id ?: return
         val mode = if (selectedBook?.isWebDav == true && readingOffline) RemoteReadMode.Offline else RemoteReadMode.Default
-        openReading(bookId, chapterId, if (fromStart) ChapterStart.Beginning else ChapterStart.Resume, mode)
+        openReading(bookId, chapterId, ChapterStart.Resume, mode)
+    }
+
+    internal fun loadReaderEdge(sessionId: Long, chapterId: String, retry: Boolean = false) {
+        val current = session ?: return
+        if (current.id != sessionId) return
+        val start = when (chapterId) {
+            current.chapters.first().previousChapterId -> ChapterStart.End
+            current.chapters.last().nextChapterId -> ChapterStart.Beginning
+            else -> return
+        }
+        if (retry) current.failures.remove(chapterId)
+        if (chapterId in current.loads || chapterId in current.failures) return
+        val load = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val book = current.opened.book
+                val mode = if (book.isWebDav && current.opened.isOffline) RemoteReadMode.Offline else RemoteReadMode.Default
+                val opened = library.openChapter(book.id, chapterId, start, mode)
+                val stillAdjacent = chapterId == current.chapters.first().previousChapterId ||
+                    chapterId == current.chapters.last().nextChapterId
+                if (!isActive || session !== current || !stillAdjacent) {
+                    opened.close()
+                    return@launch
+                }
+                current.chapters = (current.chapters + opened).sortedBy(OpenedChapter::chapterPosition)
+                prefetchChapters(current)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (session === current && isActive) {
+                    current.failures[chapterId] = ReaderChapterEdge(
+                        chapterId, libraryErrorMessage(failure), needsOffline = failure is OfflineChapterRequired,
+                    )
+                }
+            } finally {
+                current.loads.remove(chapterId)
+            }
+        }
+        current.loads[chapterId] = load
+        load.start()
+    }
+
+    private fun prefetchChapters(current: ReaderSession) {
+        val position = current.opened.chapterPosition
+        val first = current.chapters.first()
+        val last = current.chapters.last()
+        // 两侧各预读两章，为短章节和惯性滚动留出余量，并限制远程文件句柄的占用。
+        if (position - first.chapterPosition < READER_PREFETCH_CHAPTERS) {
+            first.previousChapterId?.let { loadReaderEdge(current.id, it) }
+        }
+        if (last.chapterPosition - position < READER_PREFETCH_CHAPTERS) {
+            last.nextChapterId?.let { loadReaderEdge(current.id, it) }
+        }
     }
 
     internal fun readOffline(chapterId: String) {
@@ -394,7 +464,12 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         openReading(bookId, chapterId, ChapterStart.Resume, mode)
     }
 
-    private fun openReading(bookId: String, chapterId: String?, start: ChapterStart, mode: RemoteReadMode = RemoteReadMode.Default) {
+    private fun openReading(
+        bookId: String,
+        chapterId: String?,
+        start: ChapterStart,
+        mode: RemoteReadMode = RemoteReadMode.Default,
+    ) {
         val book = selectedBook?.takeIf { it.id == bookId } ?: books.firstOrNull { it.id == bookId }
         val isRemote = book?.isRemote == true
         navigate(label = "正在打开章节…", retriable = isRemote) { progress ->
@@ -412,8 +487,10 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             }
             selectedBook = opened.book
             currentAnchor = opened.anchor
-            session = ReaderSession(++nextSessionId, opened)
+            val current = ReaderSession(++nextSessionId, opened)
+            session = current
             library.recordOpened(opened)
+            prefetchChapters(current)
         }
     }
 
@@ -475,8 +552,24 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         retryRequest?.let(::runNavigation)
     }
 
-    fun reportAnchor(sessionId: Long, anchor: ReadingAnchor) {
-        if (session?.id != sessionId || currentAnchor == anchor) return
+    internal fun reportAnchor(sessionId: Long, anchor: ReadingAnchor, visibleChapters: IntRange?) {
+        val current = session ?: return
+        if (current.id != sessionId || currentAnchor == anchor) return
+        val opened = current.chapters.firstOrNull { it.page(anchor.pageId) != null } ?: return
+        if (current.opened !== opened) {
+            flushAnchor()
+            current.opened = opened
+            currentAnchor = anchor
+            library.recordOpened(opened, anchor)
+            val position = opened.chapterPosition
+            val first = minOf(position, visibleChapters?.first ?: position) - READER_PREFETCH_CHAPTERS
+            val last = maxOf(position, visibleChapters?.last ?: position) + READER_PREFETCH_CHAPTERS
+            val (retained, passed) = current.chapters.partition { it.chapterPosition in first..last }
+            current.chapters = retained
+            passed.forEach(OpenedChapter::close)
+            prefetchChapters(current)
+            return
+        }
         currentAnchor = anchor
         pendingAnchor = anchor
         if (saveJob?.isActive == true) return
@@ -533,7 +626,8 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         val previous = session
         session = null
         currentAnchor = null
-        previous?.opened?.close()
+        previous?.loads?.values?.forEach(Job::cancel)
+        previous?.chapters?.forEach(OpenedChapter::close)
     }
 
     private fun libraryErrorMessage(failure: Exception): String = when (failure) {
@@ -559,5 +653,15 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
 
     private class NavigationAttempt(val request: NavigationRequest)
 
-    private data class ReaderSession(val id: Long, val opened: OpenedChapter)
+    private class ReaderSession(val id: Long, initial: OpenedChapter) {
+        var opened by mutableStateOf(initial)
+        var chapters by mutableStateOf(listOf(initial))
+        val loads = mutableMapOf<String, Job>()
+        val failures = mutableStateMapOf<String, ReaderChapterEdge>()
+
+        fun edge(chapterId: String?): ReaderChapterEdge? =
+            chapterId?.let { failures[it] ?: ReaderChapterEdge(it) }
+    }
 }
+
+private const val READER_PREFETCH_CHAPTERS = 2

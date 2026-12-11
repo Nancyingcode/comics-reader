@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -39,19 +40,20 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -81,6 +83,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 
 private fun BookSummary.pageCaption(): String = if (unindexedChapterCount == 0) {
     "$chapterCount 章 · $pageCount 页"
@@ -109,8 +112,8 @@ internal fun BookScreen(
     onOrganize: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    var requestedChapterId by rememberSaveable { mutableStateOf(book.lastChapterId) }
-    var showChapters by rememberSaveable { mutableStateOf(false) }
+    var requestedChapterId by rememberSaveable { mutableStateOf<String?>(null) }
+    var chapterMenuId by rememberSaveable { mutableStateOf<String?>(null) }
     var showOffline by rememberSaveable { mutableStateOf(false) }
     var offlineSelection by rememberSaveable(stateSaver = listSaver<List<String>, String>(
         save = { it },
@@ -134,55 +137,36 @@ internal fun BookScreen(
         return
     }
     var retry by remember { mutableIntStateOf(0) }
-    val result by key(requestedChapterId) {
-        produceState<Result<ChapterPreview?>?>(null, book, retry) {
-            value = readPreview { reader.previewChapter(book, requestedChapterId) }
+    val result by key(book.indexedAt) {
+        produceState<Result<List<ChapterSummary>>?>(null, book, retry) {
+            value = readPreview { reader.previewChapterSummaries(book) }
         }
     }
-    val preview = result?.getOrNull()
-    val chapter = preview?.chapter
-    val chapterStates = rememberSaveableStateHolder()
+    val chapters = result?.getOrNull().orEmpty()
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        chapterStates.SaveableStateProvider(chapter?.id.orEmpty()) {
-            BookPreviewGrid(book, preview, reader, covers) { failed, retryWindow ->
-                BookOverview(book, covers, reader, onBack, onOrganize, onDelete, onOffline = { showOffline = true })
-                when {
-                    result == null -> Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator()
-                    }
-                    chapter == null -> TextButton(onClick = { retry++ }) { Text("重试加载章节") }
-                    else -> {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(chapter.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                MutedText(if (chapter.isIndexed) "${chapter.pageCount} 页" else "页数待统计")
-                            }
-                            if (book.chapterCount > 1 || chapter.isRemote) {
-                                TextButton(onClick = { showChapters = true }) { Text("章节") }
-                            }
-                        }
-                        if (book.isWebDav && preview.needsArchiveDownload) {
-                            MutedText("保存离线后可预览本章")
-                        } else if (!chapter.isIndexed || preview.needsArchiveDownload) {
-                            Button(onClick = { reader.loadChapterPreview(book.id, chapter.id) }) {
-                                Text(if (!chapter.isIndexed) "加载本章预览" else "下载后预览")
-                            }
-                        } else if (failed) {
-                            TextButton(onClick = retryWindow) { Text("重试加载页图") }
-                        }
-                    }
+        BookPreviewGrid(
+            book, chapters, reader, covers, requestedChapterId,
+            onJumpHandled = { requestedChapterId = null },
+            onChapterList = { chapterMenuId = it },
+        ) {
+            BookOverview(book, covers, reader, onBack, onOrganize, onDelete, onOffline = { showOffline = true })
+            when {
+                result == null -> Box(Modifier.fillMaxWidth().padding(12.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
                 }
+                chapters.isEmpty() -> TextButton(onClick = { retry++ }) { Text("重试加载章节") }
             }
         }
     }
-    if (showChapters) {
+    val chapter = chapters.firstOrNull { it.id == chapterMenuId }
+    if (chapter != null) {
         ChapterSheet(
-            book, chapter?.id, chapter?.position ?: 0, reader,
-            onDismiss = { showChapters = false },
-            onSelect = { requestedChapterId = it.id; showChapters = false },
-            onRead = { showChapters = false; reader.openChapter(it.id) },
+            book, chapter.id, chapter.position, reader,
+            onDismiss = { chapterMenuId = null },
+            onSelect = { requestedChapterId = it.id; chapterMenuId = null },
+            onRead = { chapterMenuId = null; reader.openChapter(it.id) },
             onOffline = if (book.isWebDav) null else { chapter ->
-                showChapters = false
+                chapterMenuId = null
                 if (chapter.isOffline) reader.removeOffline(chapter.id) else reader.saveOffline(chapter.id)
             },
         )
@@ -264,21 +248,49 @@ private fun BookOverview(
     }
 }
 
-private const val FIRST_PAGE_ROW = 1
 private const val FAST_ROW_INTERVAL_MS = 160L
+
+private data class PreviewPosition(val chapterId: String, val firstPage: Int?) {
+    companion object {
+        fun fromKey(key: Any): PreviewPosition? {
+            val parts = (key as? String)?.split(':', limit = 2) ?: return null
+            if (parts.size != 2) return null
+            return PreviewPosition(parts[1], parts[0].toIntOrNull())
+        }
+    }
+}
+
+private data class PreviewCheck(val chapterId: String, val sourceVersion: String?)
+
+private class PreviewSection(
+    val chapter: ChapterSummary,
+    val headerIndex: Int,
+    val columns: Int,
+    val check: PreviewCheck?,
+    val availability: Result<Boolean>?,
+) {
+    val pageCount = if (chapter.isIndexed && (check == null || availability?.getOrNull() == true)) chapter.pageCount else 0
+    val rowCount = if (pageCount == 0) 0 else (pageCount - 1) / columns + 1
+
+    fun indexOf(page: Int?): Int =
+        if (page == null || pageCount == 0) headerIndex else headerIndex + 1 + page.coerceIn(0, pageCount - 1) / columns
+}
 
 @Composable
 private fun BookPreviewGrid(
     book: BookSummary,
-    preview: ChapterPreview?,
+    chapters: List<ChapterSummary>,
     reader: ReaderViewModel,
     covers: ImageLoader,
-    header: @Composable (failed: Boolean, retry: () -> Unit) -> Unit,
+    requestedChapterId: String?,
+    onJumpHandled: () -> Unit,
+    onChapterList: (String) -> Unit,
+    overview: @Composable () -> Unit,
 ) {
-    val chapter = preview?.chapter
-    val pageCount = if (preview == null || preview.needsArchiveDownload) 0 else preview.chapter.pageCount
-    val listState = rememberLazyListState()
-    var deferGridLoads by remember(listState) { mutableStateOf(false) }
+    val listState = remember { LazyListState() }
+    val checks = remember(book.indexedAt, reader.offlineRevision) { mutableStateMapOf<PreviewCheck, Result<Boolean>>() }
+    val chapterPages = remember { mutableStateMapOf<String, PreviewItems<LibraryPage>>() }
+    var deferGridLoads by remember { mutableStateOf(false) }
     LaunchedEffect(listState) {
         var previousRowAt: Long? = null
         // One timer for the grid keeps rows crossed during a fast fling from competing with frame rendering.
@@ -294,12 +306,81 @@ private fun BookPreviewGrid(
                 }
             }
     }
-    var firstPageKey by rememberSaveable { mutableStateOf<String?>(null) }
-    var firstPagePosition by rememberSaveable { mutableStateOf<Int?>(null) }
+    val visiblePages by remember(listState) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            listState.layoutInfo.visibleItemsInfo.mapNotNull { PreviewPosition.fromKey(it.key) }
+                .groupBy({ it.chapterId }, { it.firstPage ?: 0 })
+                .mapValues { (_, pages) -> pages.first()..pages.last() }
+        }
+    }
+    var anchorKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var sourceKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var anchorOffset by rememberSaveable { mutableIntStateOf(0) }
     var anchorColumns by rememberSaveable { mutableIntStateOf(0) }
     BoxWithConstraints(Modifier.widthIn(max = 900.dp).fillMaxSize()) {
         val columns = ((maxWidth - 22.dp) / 142.dp).toInt().coerceAtLeast(3)
-        val rowCount = if (pageCount == 0) 0 else (pageCount - 1) / columns + 1
+        val availability = checks.toMap()
+        val sections = remember(chapters, columns, availability) {
+            var index = 1
+            chapters.associate { chapter ->
+                val isArchive = chapter.isRemote && ArchiveLocation.fromChapterId(chapter.id) != null
+                val needsArchiveCheck = isArchive && chapter.isIndexed
+                val needsImageListing = chapter.isRemote && !isArchive && !chapter.isIndexed
+                val needsCheck = needsArchiveCheck || needsImageListing
+                val check = if (needsCheck) PreviewCheck(chapter.id, chapter.sourceVersion) else null
+                val section = PreviewSection(chapter, index, columns, check, check?.let(availability::get))
+                index += section.rowCount + 1
+                chapter.id to section
+            }
+        }
+        val currentSections by rememberUpdatedState(sections)
+        val hasChapters = sections.isNotEmpty()
+        LaunchedEffect(listState, book.indexedAt, columns, hasChapters) {
+            if (!hasChapters) return@LaunchedEffect
+            val anchor = anchorKey?.let(PreviewPosition::fromKey)
+            val section = anchor?.chapterId?.let(currentSections::get)
+            val check = section?.check
+            if (anchor?.firstPage != null && section != null && check != null && section.availability == null) {
+                checks[check] = readPreview { reader.canPreviewChapter(book, section.chapter) }
+                snapshotFlow {
+                    val current = currentSections[check.chapterId]
+                    current?.check == check && current.availability == null
+                }.first { !it }
+            }
+            val restoredSection = anchor?.chapterId?.let(currentSections::get)
+            val restoredPage = sourceKey?.let { pageKey ->
+                restoredSection?.let {
+                    readPreview { reader.previewPagePosition(book.id, it.chapter.id, pageKey) }.getOrNull()
+                }
+            } ?: anchor?.firstPage
+            if (anchorKey != null) {
+                val columnsChanged = anchorColumns != columns
+                val pageUnavailable = restoredPage != null && (restoredSection == null || restoredSection.pageCount == 0)
+                val offset = if (columnsChanged || pageUnavailable) 0 else anchorOffset
+                listState.scrollToItem(restoredSection?.indexOf(restoredPage) ?: 0, offset)
+            }
+            anchorColumns = columns
+            snapshotFlow {
+                val firstIndex = listState.firstVisibleItemIndex
+                val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == firstIndex }
+                val itemPosition = item?.let { PreviewPosition.fromKey(it.key) }
+                val page = itemPosition?.firstPage?.let { chapterPages[itemPosition.chapterId]?.entries?.get(it) }
+                Triple(item?.key as? String, page?.sourceKey, listState.firstVisibleItemScrollOffset)
+            }.collect { (key, pageKey, offset) ->
+                if (key != null) {
+                    if (key != anchorKey || pageKey != null) sourceKey = pageKey
+                    anchorKey = key
+                    anchorOffset = offset
+                }
+            }
+        }
+        LaunchedEffect(requestedChapterId, hasChapters) {
+            if (requestedChapterId == null || !hasChapters) return@LaunchedEffect
+            currentSections[requestedChapterId]?.let { listState.scrollToItem(it.headerIndex) }
+            onJumpHandled()
+        }
+        PreviewSectionLoads(book, sections, checks, chapterPages, reader, { visiblePages }, { deferGridLoads })
+
         val textMeasurer = rememberTextMeasurer()
         val labelStyle = MaterialTheme.typography.bodyMedium
         val digits = remember(textMeasurer, labelStyle) {
@@ -308,86 +389,133 @@ private fun BookPreviewGrid(
         val labelSpace = with(LocalDensity.current) { digits.first().size.height.toDp() } + 5.dp
         val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
         val currentColor = MaterialTheme.colorScheme.primary
-        val pages = key(book.indexedAt, chapter?.sourceVersion) {
-            rememberPreviewItems(
-                pageCount, blockSize = columns * 4, position = LibraryPage::position,
-                visibleRange = {
-                    if (deferGridLoads) return@rememberPreviewItems null
-                    val firstRow = listState.firstVisibleItemIndex
-                    val lastRow = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: firstRow
-                    val firstPage = (firstRow - FIRST_PAGE_ROW).coerceAtLeast(0) * columns
-                    firstPage..maxOf(firstPage, lastRow * columns - 1)
-                },
-                load = { start, end ->
-                    reader.previewPages(book.id, checkNotNull(chapter).id, start, end)
-                },
-            )
-        }
-        LaunchedEffect(chapter?.id, chapter?.sourceVersion, book.indexedAt, columns, pageCount) {
-            if (chapter == null || pageCount == 0) return@LaunchedEffect
-            val anchor = firstPageKey
-            val position = anchor?.let { readPreview { reader.previewPagePosition(book.id, chapter.id, it) }.getOrNull() }
-                ?: firstPagePosition
-            val columnsChanged = anchorColumns != 0 && anchorColumns != columns
-            val row = position?.let { it.coerceIn(0, pageCount - 1) / columns + FIRST_PAGE_ROW }
-            if (columnsChanged || (row != null && row != listState.firstVisibleItemIndex)) {
-                // A previous pixel offset can skip the anchor entirely when rotation makes the rows shorter.
-                listState.scrollToItem(row ?: 0, if (columnsChanged) 0 else listState.firstVisibleItemScrollOffset)
-            }
-            anchorColumns = columns
-            snapshotFlow {
-                val firstRow = listState.firstVisibleItemIndex
-                val firstPage = if (firstRow < FIRST_PAGE_ROW) null else (firstRow - FIRST_PAGE_ROW) * columns
-                firstPage to firstPage?.let { pages.entries[it]?.sourceKey }
-            }.collect { (firstPage, sourceKey) ->
-                // A fling can cross a window before its metadata arrives; keep a page anchor across column changes.
-                firstPagePosition = firstPage
-                firstPageKey = sourceKey
-            }
-        }
+        val rowCount = sections.values.lastOrNull()?.let { it.headerIndex + it.rowCount + 1 } ?: 1
         LazyColumn(
             state = listState, modifier = Modifier.fillMaxSize().semantics {
-                collectionInfo = CollectionInfo(rowCount + FIRST_PAGE_ROW, columns)
+                collectionInfo = CollectionInfo(rowCount, columns)
             },
             contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             item(key = "book", contentType = "overview") {
                 Column(Modifier.fillMaxWidth().semantics {
                     collectionItemInfo = CollectionItemInfo(0, 1, 0, columns)
-                }, verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    header(pages.failed) { pages.retry++ }
-                }
+                }, verticalArrangement = Arrangement.spacedBy(14.dp), content = { overview() })
             }
-            items(rowCount, key = { it * columns }) { row ->
-                val start = row * columns
-                val size = minOf(columns, pageCount - start)
-                // The list precomposes a whole row together; unrelated metadata windows leave its tiles intact.
-                val rowPages = remember(pages, start, size) {
-                    derivedStateOf(structuralEqualityPolicy()) { List(size) { pages.entries[start + it] } }
-                }.value
-                val numbers = remember(start, size) { List(size) { (start + it + 1).toString() } }
-                val labels = Modifier.drawPageNumbers(
-                    numbers, digits, columns, chapter?.lastPageNumber?.minus(start + 1), labelColor, currentColor,
-                )
-                Row(Modifier.fillMaxWidth().then(labels), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    for (column in 0 until columns) {
-                        if (column >= size) {
-                            Spacer(Modifier.weight(1f))
-                        } else {
-                            val page = rowPages[column]
-                            val number = start + column + 1
-                            PageTile(
-                                page, number, chapter?.lastPageNumber == number, book.indexedAt, covers,
-                                modifier = Modifier.weight(1f).semantics {
-                                    collectionItemInfo = CollectionItemInfo(row + FIRST_PAGE_ROW, 1, column, 1)
-                                }, labelSpace = labelSpace, deferGridLoads = { deferGridLoads },
-                                onRead = { if (page != null) reader.openPage(book.id, page.chapterId, page.sourceKey) },
-                            )
+            for ((chapterId, section) in sections) {
+                val chapter = section.chapter
+                item(key = "chapter:$chapterId", contentType = "chapter") {
+                    Column(Modifier.fillMaxWidth().semantics {
+                        collectionItemInfo = CollectionItemInfo(section.headerIndex, 1, 0, columns)
+                    }) {
+                        ChapterPreviewHeader(book, section, reader, onChapterList = { onChapterList(chapterId) },
+                            onRetry = { section.check?.let(checks::remove) },
+                            pages = chapterPages[chapterId])
+                    }
+                }
+                items(section.rowCount, key = { "${it * columns}:$chapterId" }, contentType = { "pages" }) { row ->
+                    val start = row * columns
+                    val size = minOf(columns, section.pageCount - start)
+                    val pages = chapterPages[chapterId]
+                    // Rows retain their tiles when a metadata window for another chapter changes.
+                    val rowPages = remember(pages, start, size) {
+                        derivedStateOf(structuralEqualityPolicy()) { List(size) { pages?.entries?.get(start + it) } }
+                    }.value
+                    val numbers = remember(start, size) { List(size) { (start + it + 1).toString() } }
+                    val labels = Modifier.drawPageNumbers(
+                        numbers, digits, columns, chapter.lastPageNumber?.minus(start + 1), labelColor, currentColor,
+                    )
+                    Row(Modifier.fillMaxWidth().then(labels), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        for (column in 0 until columns) {
+                            if (column >= size) {
+                                Spacer(Modifier.weight(1f))
+                            } else {
+                                val page = rowPages[column]
+                                val number = start + column + 1
+                                PageTile(
+                                    page, number, chapter.lastPageNumber == number, book.indexedAt, covers,
+                                    modifier = Modifier.weight(1f).semantics {
+                                        collectionItemInfo = CollectionItemInfo(section.headerIndex + row + 1, 1, column, 1)
+                                    }, labelSpace = labelSpace, deferGridLoads = { deferGridLoads },
+                                    onRead = { if (page != null) reader.openPage(book.id, page.chapterId, page.sourceKey) },
+                                )
+                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PreviewSectionLoads(
+    book: BookSummary,
+    currentSections: Map<String, PreviewSection>,
+    checks: MutableMap<PreviewCheck, Result<Boolean>>,
+    chapterPages: MutableMap<String, PreviewItems<LibraryPage>>,
+    reader: ReaderViewModel,
+    visiblePages: () -> Map<String, IntRange>,
+    deferGridLoads: () -> Boolean,
+) {
+    val visible by rememberUpdatedState(visiblePages)
+    val visibleChapters by remember {
+        derivedStateOf(structuralEqualityPolicy()) { visible().keys }
+    }
+    for (id in visibleChapters) {
+        val section = currentSections[id] ?: continue
+        key(id, book.indexedAt, section.chapter.sourceVersion) {
+            val check = section.check
+            if (check != null && section.availability == null) {
+                LaunchedEffect(check, checks) {
+                    checks[check] = readPreview { reader.canPreviewChapter(book, section.chapter) }
+                }
+            }
+            if (section.pageCount > 0) {
+                val pages = rememberPreviewItems(
+                    section.pageCount, blockSize = section.columns * 4, position = LibraryPage::position,
+                    visibleRange = {
+                        if (deferGridLoads()) null else visible()[id]?.let { it.first..(it.last + section.columns - 1) }
+                    },
+                    load = { start, end -> reader.previewPages(book.id, id, start, end) },
+                )
+                DisposableEffect(pages) {
+                    chapterPages[id] = pages
+                    onDispose { if (chapterPages[id] === pages) chapterPages.remove(id) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChapterPreviewHeader(
+    book: BookSummary,
+    section: PreviewSection,
+    reader: ReaderViewModel,
+    onChapterList: () -> Unit,
+    onRetry: () -> Unit,
+    pages: PreviewItems<LibraryPage>?,
+) {
+    val chapter = section.chapter
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(chapter.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            MutedText(if (chapter.isIndexed) "${chapter.pageCount} 页" else "页数待统计")
+        }
+        if (book.chapterCount > 1 || chapter.isRemote) {
+            TextButton(onClick = onChapterList) { Text("章节") }
+        }
+    }
+    val waitingForPreview = section.check != null && section.availability == null
+    val needsDownload = section.availability?.getOrNull() == false
+    when {
+        waitingForPreview -> MutedText("正在加载本章预览…")
+        section.availability?.isFailure == true -> TextButton(onClick = onRetry) { Text("重试加载本章预览") }
+        book.isWebDav && needsDownload -> MutedText("保存离线后可预览本章")
+        !chapter.isIndexed || needsDownload -> Button(onClick = { reader.loadChapterPreview(book.id, chapter.id) }) {
+            Text(if (needsDownload) "下载后预览" else "加载本章预览")
+        }
+        pages?.failed == true -> TextButton(onClick = { pages.retry++ }) { Text("重试加载页图") }
     }
 }
 

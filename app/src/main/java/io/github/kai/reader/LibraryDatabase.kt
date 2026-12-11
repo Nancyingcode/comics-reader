@@ -278,9 +278,6 @@ internal interface LibraryDao {
     @Query("SELECT * FROM books WHERE sourceKey = :sourceKey AND isArchive = :isArchive")
     suspend fun bookForSource(sourceKey: String, isArchive: Boolean): LibraryBook?
 
-    @Query("$CHAPTER_SUMMARIES AND c.id = :chapterId")
-    suspend fun chapterSummary(bookId: String, chapterId: String): ChapterSummaryRow?
-
     @Query("$CHAPTER_SUMMARIES AND c.position >= :start AND c.position < :end ORDER BY c.position")
     suspend fun chapterWindow(bookId: String, start: Int, end: Int): List<ChapterSummaryRow>
 

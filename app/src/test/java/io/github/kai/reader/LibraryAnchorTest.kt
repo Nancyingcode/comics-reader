@@ -19,6 +19,23 @@ class LibraryAnchorTest {
     }
 
     @Test
+    fun `going back a chapter opens its last page at the bottom despite an earlier bookmark`() {
+        val first = page("first", "first-file", 0, height = 800)
+        val saved = LibraryProgress("book", "chapter", "first-file", 0, 0.2, 1)
+
+        for (height in listOf(100, 1200)) {
+            val pages = listOf(first, page("last", "last-file", 1, height))
+            val anchor = resolveOpeningAnchor(pages, saved, ChapterStart.End)
+            val layout = ReaderLayout(pages.map { it.image.readerPage() }, 100, 300)
+            val location = layout.restoreViewport(null, anchor)
+
+            assertEquals(ReadingAnchor("last", 1.0), anchor)
+            assertEquals(layout.atProgress(1.0), location)
+            assertEquals("last", layout.progressPreview(location).page.id)
+        }
+    }
+
+    @Test
     fun `reordered page under a different tree grant keeps its fraction`() {
         val pages = listOf(page("different", "different", 0), page("new-grant", "same-file", 1))
         val saved = LibraryProgress("book", "chapter", "same-file", 0, 0.63, 1)
@@ -42,6 +59,6 @@ class LibraryAnchorTest {
         assertEquals(ReadingAnchor("first", 0.0), resolveAnchor(pages, saved))
     }
 
-    private fun page(id: String, sourceKey: String, position: Int) =
-        LibraryPage("book", "chapter", sourceKey, position, LibraryImage(id, id, 100, 100, false))
+    private fun page(id: String, sourceKey: String, position: Int, height: Int = 100) =
+        LibraryPage("book", "chapter", sourceKey, position, LibraryImage(id, id, 100, height, false))
 }
