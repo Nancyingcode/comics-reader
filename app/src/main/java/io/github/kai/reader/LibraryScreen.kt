@@ -101,6 +101,28 @@ private enum class LibraryTab(val label: String, val icon: Int) {
     Shelf("书架", R.drawable.ic_library_shelf),
 }
 
+private enum class LibraryFilter(val label: String) {
+    All("全部"), FavoriteUnread("收藏且未读"), FavoriteRead("收藏且已读");
+
+    fun matches(book: BookSummary): Boolean = when (this) {
+        All -> true
+        FavoriteUnread -> book.isFavorite && book.lastReadAt == null
+        FavoriteRead -> book.isFavorite && book.lastReadAt != null
+    }
+}
+
+private val LibraryFilterSaver = Saver<LibraryFilter, Any>(
+    save = { it.name },
+    restore = { saved ->
+        // The 0.4.2 host can restore its Boolean unread filter after the patch loads.
+        when (saved) {
+            true -> LibraryFilter.FavoriteUnread
+            false -> LibraryFilter.All
+            else -> LibraryFilter.entries.find { it.name == saved } ?: LibraryFilter.All
+        }
+    },
+)
+
 @Composable
 internal fun LibraryScreen(
     reader: ReaderViewModel,
@@ -194,15 +216,12 @@ private fun HomeScreen(
         )
     }
     val books = reader.books
-    var favoritesUnread by rememberSaveable { mutableStateOf(false) }
-    val visibleBooks = remember(books, search, favoritesUnread) {
-        books.filter { book ->
-            val matchesFilter = !favoritesUnread || (book.isFavorite && book.lastReadAt == null)
-            matchesFilter && book.name.contains(search, ignoreCase = true)
-        }
+    var filter by rememberSaveable(stateSaver = LibraryFilterSaver) { mutableStateOf(LibraryFilter.All) }
+    val visibleBooks = remember(books, search, filter) {
+        books.filter { book -> filter.matches(book) && book.name.contains(search, ignoreCase = true) }
     }
     val recent = books.firstOrNull { it.lastReadAt != null }
-    val showResume = recent != null && search.isEmpty() && !favoritesUnread
+    val showResume = recent != null && search.isEmpty() && filter == LibraryFilter.All
     Column(Modifier.fillMaxSize()) {
         LibrarySearchBar(
             query, onQueryChange, onDirectory, onArchive, onWebDav, onHttps, searchFocusRequester, onSearchFocusChanged,
@@ -214,7 +233,7 @@ private fun HomeScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val title = when {
-                favoritesUnread -> "收藏且未读"
+                filter != LibraryFilter.All -> filter.label
                 search.isNotEmpty() -> "搜索结果"
                 else -> "全部"
             }
@@ -234,10 +253,13 @@ private fun HomeScreen(
                 }
                 if (active) {
                     DropdownMenu(expanded = showMore, onDismissRequest = { showMore = false }) {
-                        DropdownMenuItem(text = { Text(if (favoritesUnread) "显示全部" else "收藏且未读") }, onClick = {
-                            favoritesUnread = !favoritesUnread
-                            showMore = false
-                        })
+                        for (option in listOf(LibraryFilter.FavoriteUnread, LibraryFilter.FavoriteRead)) {
+                            val selected = filter == option
+                            DropdownMenuItem(text = { Text(if (selected) "显示全部" else option.label) }, onClick = {
+                                filter = if (selected) LibraryFilter.All else option
+                                showMore = false
+                            })
+                        }
                         if (updateUrl.isNotBlank()) {
                             DropdownMenuItem(text = { Text("检查热更新") }, onClick = {
                                 showMore = false
@@ -271,7 +293,7 @@ private fun HomeScreen(
                 }
                 reader.libraryLoading -> LibraryEmptyState("正在读取书库…", loading = true)
                 search.isNotEmpty() -> LibraryEmptyState("没有找到匹配的图书")
-                favoritesUnread -> LibraryEmptyState("没有收藏且未读的图书")
+                filter != LibraryFilter.All -> LibraryEmptyState("没有${filter.label}的图书")
                 else -> LibraryEmptyState("还没有图书", "点击右上角的导入图标添加漫画")
             }
             AnimatedSearchAction(
