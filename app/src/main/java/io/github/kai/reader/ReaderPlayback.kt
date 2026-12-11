@@ -41,6 +41,7 @@ internal enum class ReaderPlaybackSpeed(val label: String, val intervalMs: Long)
     Normal("1×", 12_000L),
     Fast("1.5×", 8_000L),
     Double("2×", 6_000L),
+    Quadruple("4×", 3_000L),
 }
 
 internal enum class PlaybackContent { Loading, Ready, Failed }
