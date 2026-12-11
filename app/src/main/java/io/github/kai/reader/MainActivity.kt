@@ -151,22 +151,26 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                             }
-                            browser != null -> {
-                                BackHandler { if (browser.canGoBack) reader.webDavBack() else reader.closeWebDav() }
-                                WebDavScreen(browser, covers, reader::webDavBack, reader::closeWebDav,
-                                    reader::browseWebDav, reader::importWebDav, reader::retryOperation)
-                            }
                             selected != null -> bookState.SaveableStateProvider(selected.id) {
-                                val backToLibrary = {
+                                val closeBook = {
                                     bookState.removeState(selected.id)
-                                    reader.backToLibrary()
+                                    reader.closeBook()
                                 }
-                                BackHandler(onBack = backToLibrary)
+                                BackHandler(onBack = closeBook)
                                 BookScreen(
-                                    selected, covers, reader, backToLibrary,
+                                    selected, covers, reader, closeBook,
                                     onOrganize = { bookToOrganizeId = selected.id },
                                     onDelete = { bookToDeleteId = selected.id },
                                 )
+                            }
+                            browser != null -> libraryState.SaveableStateProvider("webDav") {
+                                val closeWebDav = {
+                                    libraryState.removeState("webDav")
+                                    reader.closeWebDav()
+                                }
+                                BackHandler { if (browser.canGoBack) reader.webDavBack() else closeWebDav() }
+                                WebDavScreen(browser, covers, reader::webDavBack, closeWebDav,
+                                    reader::browseWebDav, reader::importWebDav, reader::retryWebDav)
                             }
                             else -> libraryState.SaveableStateProvider("library") {
                                 LibraryScreen(
