@@ -18,6 +18,7 @@ import okio.Buffer
 import org.apache.commons.compress.archivers.zip.Zip64Mode
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
 import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream
+import org.apache.commons.compress.utils.SeekableInMemoryByteChannel
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,6 +33,48 @@ import org.junit.rules.TemporaryFolder
 class RemoteRangeArchiveTest {
     @get:Rule
     val directory = TemporaryFolder()
+
+    @Test
+    fun fullAndRangeIndexesReadDistinctUnicodeChaptersSharingALegacyName() = runBlocking {
+        val payloads = mapOf("第1话" to byteArrayOf(1), "第1画" to byteArrayOf(2), "第2话" to byteArrayOf(3))
+        val entries = payloads.map { (chapter, payload) ->
+            val path = "$chapter/0001.jpg"
+            ZipArchiveEntry(path).apply { addExtraField(unicodePath(path)) } to payload
+        }
+        val bytes = zipWithNames(gbk, *entries.toTypedArray())
+        val endpoint = RangeEndpoint(Asset(bytes))
+        val reader = RemoteRangeArchives(endpoint.transport)
+        val rangeIndex = checkNotNull(reader.open(source, null))
+        val ranged = rangeIndex.catalog(source.id, "漫画", splitByFolder = true)
+
+        openCentralDirectory(SeekableInMemoryByteChannel(bytes)).use { zip ->
+            val full = zip.catalog(source.id, "漫画", true) {}
+            assertEquals(payloads.keys, full.chapters.map(LocalChapter::name).toSet())
+            assertEquals(full.chapters.size, full.chapters.distinctBy(LocalChapter::id).size)
+            assertEquals(full.chapters.map(LocalChapter::name), ranged.chapters.map(LocalChapter::name))
+            for ((localChapter, rangeChapter) in full.chapters.zip(ranged.chapters)) {
+                assertEquals(localChapter.id, rangeChapter.id)
+                val page = localChapter.pages.single()
+                val rangePage = rangeChapter.pages.single()
+                assertEquals(page.id, rangePage.id)
+                val location = checkNotNull(ArchiveLocation.fromPageId(page.id))
+                val expected = payloads.getValue(localChapter.name)
+                val entry = zip.pageEntry(location, page)
+                assertArrayEquals(expected, zip.getInputStream(entry).use { it.readBytes() })
+                val target = directory.newFile()
+                reader.extract(source, null, rangeIndex.version, location.path, rangePage.archiveVersion, target) {}
+                assertArrayEquals(expected, target.readBytes())
+            }
+            val existing = full.chapters.single { it.name == "第2话" }
+            assertEquals(ArchiveLocation(source.id, "??2??").chapterId(), existing.id)
+            assertEquals(ArchiveLocation(source.id, "??2??/0001.jpg").pageId(), existing.pages.single().id)
+        }
+        val reordered = zipWithNames(gbk, *entries.reversed().toTypedArray())
+        openCentralDirectory(SeekableInMemoryByteChannel(reordered)).use { zip ->
+            val chapters = zip.catalog(source.id, "漫画", true) {}.chapters
+            assertEquals(ranged.chapters.map { it.pages.single().id }, chapters.map { it.pages.single().id })
+        }
+    }
 
     @Test
     fun zip32AndZip64ReadOnlyTargetEntriesThroughPinnedRanges() = runBlocking {
