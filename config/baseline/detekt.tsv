@@ -38,7 +38,7 @@ app/src/main/java/io/github/kai/reader/OfflineChaptersScreen.kt	detekt.TooGeneri
 app/src/main/java/io/github/kai/reader/ReaderControllerInput.kt	detekt.MagicNumber	1
 app/src/main/java/io/github/kai/reader/ReaderControllerInput.kt	detekt.ReturnCount	2
 app/src/main/java/io/github/kai/reader/ReaderLayout.kt	detekt.MagicNumber	1
-app/src/main/java/io/github/kai/reader/ReaderLayout.kt	detekt.ReturnCount	2
+app/src/main/java/io/github/kai/reader/ReaderLayout.kt	detekt.ReturnCount	1
 app/src/main/java/io/github/kai/reader/ReaderPlayback.kt	detekt.MagicNumber	5
 app/src/main/java/io/github/kai/reader/ReaderProgressPanel.kt	detekt.CyclomaticComplexMethod	1
 app/src/main/java/io/github/kai/reader/ReaderScreen.kt	detekt.CyclomaticComplexMethod	3

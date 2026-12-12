@@ -2,6 +2,7 @@ package io.github.kai.reader
 
 import kotlin.math.roundToLong
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -94,6 +95,46 @@ class ReaderLayoutTest {
         assertEquals(3844, strips.sumOf { it.heightPx })
         assertEquals(reopened, fullscreen.restoreViewport(resized, null))
         assertEquals(withControls.atProgress(1.0), withControls.restoreViewport(fullscreen.atProgress(1.0), null))
+    }
+
+    @Test
+    fun picoPlaybackKeepsItsOffsetWhenTheNextPageFinishesLoading() {
+        val current = ReaderPage("current", "1.jpg", 720, 1280)
+        val next = ReaderPage("next", "2.jpg", 0, 0)
+        for ((width, height) in listOf(1082 to 1922, 1922 to 1082)) {
+            val estimate = next.copy(width = width, height = height)
+            val before = ReaderLayout(listOf(current, estimate), width, height, fitFullPage = true)
+            val measured = next.copy(width = 720, height = 360)
+            val after = ReaderLayout(listOf(current, measured), width, height, fitFullPage = true)
+            val offset = (height * 950L / ReaderPlaybackSpeed.Quadruple.intervalMs).toInt()
+            val playing = before.atStrip(0, offset)
+
+            val previousSizes = mapOf(current.id to current)
+            val appliedSizes = previousSizes + (next.id to measured)
+            assertTrue(playing.anchor.canKeepPageOffset(true, previousSizes, appliedSizes))
+            assertFalse(playing.anchor.canKeepPageOffset(false, previousSizes, appliedSizes))
+            assertEquals(playing, after.atStrip(0, offset))
+            assertEquals(playing, after.restoreViewport(playing, null))
+        }
+    }
+
+    @Test
+    fun picoOpeningPreservesAnExplicitChapterEnd() {
+        val chapterEnd = ReadingAnchor("last", 1.0)
+        assertEquals(chapterEnd, chapterEnd.forReaderOpening(fitFullPage = true))
+    }
+
+    @Test
+    fun picoRemapsTheFractionWhenTheVisiblePageChangesHeight() {
+        val current = ReaderPage("current", "1.jpg", 720, 1280)
+        val next = ReaderPage("next", "2.jpg", 720, 1280)
+        val before = ReaderLayout(listOf(current, next), 1082, 1922, fitFullPage = true)
+        val measured = listOf(current.copy(height = 480), next)
+        val after = ReaderLayout(measured, 1082, 1922, fitFullPage = true)
+        val playing = before.atStrip(0, 961)
+
+        assertFalse(playing.anchor.canKeepPageOffset(true, emptyMap(), mapOf(current.id to measured.first())))
+        assertEquals(after.atStrip(0, 361), after.atAnchor(playing.anchor))
     }
 
     @Test

@@ -57,6 +57,22 @@ internal data class ReaderLocation(
     val progress: Double,
 )
 
+internal fun ReadingAnchor.forReaderOpening(fitFullPage: Boolean): ReadingAnchor {
+    // 仅首次打开时将旧版头显的半页进度对齐页首。1.0 是显式章尾，需按所属章节定位。
+    val alignToPageStart = fitFullPage && fraction != 1.0
+    return if (alignToPageStart) copy(fraction = 0.0) else this
+}
+
+internal fun ReadingAnchor.canKeepPageOffset(
+    fitFullPage: Boolean,
+    previousSizes: Map<String, ReaderPage>,
+    appliedSizes: Map<String, ReaderPage>,
+): Boolean {
+    // 整页模式下每页只有一个条带，邻页补齐尺寸不会改变当前页的 key 和页内偏移。
+    // 当前页自身补齐尺寸时仍需按比例重新定位，避免沿用占位图的像素偏移。
+    return if (fitFullPage) previousSizes[pageId] == appliedSizes[pageId] else previousSizes == appliedSizes
+}
+
 internal data class PagePreviewRegion(val top: Double, val bottom: Double) {
     fun rows(height: Int): IntRange {
         val start = (top * height).toInt().coerceIn(0, height - 1)
@@ -198,10 +214,7 @@ internal class ReaderLayout(
     fun restoreViewport(previous: ReaderLocation?, initial: ReadingAnchor?): ReaderLocation {
         // 工具栏收放或补齐页面尺寸会改变可滚动范围，原先停在章尾时仍须显示最后一行。
         if (previous?.progress == 1.0) return atProgress(1.0)
-        val anchor = previous?.anchor ?: initial
-        // 旧版头显的进度可能在半页处，重新进入整页阅读时从该页页首展示。
-        if (fitFullPage && previous == null) return atAnchor(anchor?.copy(fraction = 0.0))
-        return atAnchor(anchor)
+        return atAnchor(previous?.anchor ?: initial?.forReaderOpening(fitFullPage))
     }
 
     fun atAnchor(anchor: ReadingAnchor?): ReaderLocation {
