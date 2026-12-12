@@ -6,12 +6,12 @@
 2. 从同一宿主源码制作候选 APK，保留渠道、TINKER_ID、包名、versionCode、签名和构建配置，仅加入要发布的代码改动。每个补丁均以归档的宿主为起点，并包含该基线至今需要保留的修改。
 3. 从阅读器仓库根目录运行下列命令。示例使用无空格的绝对路径，输出目录必须是新目录。签名密码由 `jarsigner` 交互读取。
 
-```powershell
-.\gradlew.bat -p tools/tinker run --args="D:/release/base.apk D:/release/candidate.apk host-a D:/release/patch-1"
-jarsigner -keystore D:/keys/reader.jks -sigalg SHA256withRSA -digestalg SHA-256 -signedjar D:/release/patch-1-signed.apk D:/release/patch-1/patch_unsigned.apk reader
-```
+   ```powershell
+   .\gradlew.bat -p tools/tinker run --args="D:/release/base.apk D:/release/candidate.apk host-a D:/release/patch-1"
+   jarsigner -keystore D:/keys/reader.jks -sigalg SHA256withRSA -digestalg SHA-256 -signedjar D:/release/patch-1-signed.apk D:/release/patch-1/patch_unsigned.apk reader
+   ```
 
-签名示例适用于 RSA 宿主密钥。工具将宿主 APK 摘要写入 Tinker 包元数据，使平台可以在归档时核对基线。后台只需要签名后的补丁文件。
+   签名示例适用于 RSA 宿主密钥。工具将宿主 APK 摘要写入 Tinker 包元数据，使平台可以在归档时核对基线。后台只需要签名后的补丁文件。
 
 4. 在渠道的“原生基线”页选择已登记的宿主，上传补丁，保存草稿后点击“发布补丁”。
 5. 在阅读器书库的“更多”菜单点“检查热更新”。显示“补丁已就绪，下次冷启动生效”后，结束阅读器进程并重新打开。仅切换到后台可能保留原进程。

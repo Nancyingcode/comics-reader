@@ -1,0 +1,25 @@
+{
+  "name": "kai-reader-quality",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.8.0",
+  "engines": {
+    "node": ">=24.4.0"
+  },
+  "scripts": {
+    "hooks:install": "cd ../.. && husky",
+    "commitlint": "commitlint --cwd ../.. --config tools/quality/commitlint.config.mjs",
+    "lint:index": "node scripts/lint-index.mjs",
+    "lint:docs": "node scripts/lint-docs.mjs",
+    "lint": "cd ../.. && eslint --config tools/quality/eslint.config.mjs tools/quality tools/native --max-warnings 0 && node tools/quality/scripts/lint-docs.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "21.2.4",
+    "@commitlint/config-conventional": "21.2.4",
+    "@eslint/js": "10.0.1",
+    "eslint": "10.13.0",
+    "husky": "9.1.7",
+    "markdownlint": "0.38.0"
+  }
+}

@@ -1,0 +1,28 @@
+config:
+  warningsAsErrors: true
+console-reports:
+  active: false
+complexity:
+  CyclomaticComplexMethod:
+    allowedComplexity: 15
+  LargeClass:
+    allowedLines: 500
+  LongMethod:
+    allowedLines: 60
+    ignoreAnnotated: [Composable]
+  LongParameterList:
+    allowedFunctionParameters: 6
+    ignoreDataClasses: true
+    ignoreAnnotated: [Composable]
+  NestedBlockDepth:
+    allowedDepth: 4
+naming:
+  FunctionNaming:
+    ignoreAnnotated: [Composable]
+style:
+  # 行宽由 ktlint 统一检查，避免同一行产生两套基线。
+  MaxLineLength:
+    active: false
+  MagicNumber:
+    ignorePropertyDeclaration: true
+    ignoreAnnotated: [Composable]

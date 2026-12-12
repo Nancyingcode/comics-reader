@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+# 入口必须先于 Node 加载进行核对，避免工作区中未暂存的规则覆盖实际提交的版本。
+entry=tools/quality/scripts/lint-index.mjs
+changed=$(git --no-optional-locks ls-files --modified --others -- .husky/pre-commit "$entry" tools/quality/package.json)
+if [ -n "$changed" ]; then
+  printf '提交检查入口与暂存区不一致，请先处理以下文件：\n%s\n' "$changed" >&2
+  exit 1
+fi
+exec node "$entry"

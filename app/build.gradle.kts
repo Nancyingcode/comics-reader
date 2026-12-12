@@ -10,8 +10,10 @@ val otaEndpoint = providers.gradleProperty("kaiOtaQueryUrl").orNull.orEmpty()
 val otaBaseline = providers.gradleProperty("kaiTinkerId").orNull.orEmpty()
 if (otaEndpoint.isNotEmpty()) {
     val uri = URI.create(otaEndpoint)
-    require(uri.scheme == "https" && uri.host != null && uri.userInfo == null &&
-        uri.query == null && uri.fragment == null && uri.path.endsWith("/tinker/updates"))
+    require(
+        uri.scheme == "https" && uri.host != null && uri.userInfo == null &&
+            uri.query == null && uri.fragment == null && uri.path.endsWith("/tinker/updates"),
+    )
     require(otaBaseline.matches(Regex("[a-zA-Z0-9_.-]{1,128}")))
 }
 
@@ -46,7 +48,10 @@ android {
         }
     }
 
-    buildFeatures { compose = true; resValues = true }
+    buildFeatures {
+        compose = true
+        resValues = true
+    }
     // 回环 CA 与推理诊断只用于验收，普通 APK 使用 Android 默认的 TLS 信任配置。
     if (providers.gradleProperty("kaiStage4Fixture").orNull == "true") {
         sourceSets.getByName("debug") {
@@ -62,6 +67,10 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+}
+
+tasks.withType<JavaCompile>().configureEach {
+    options.compilerArgs.add("-Xlint:deprecation,unchecked,rawtypes")
 }
 
 ksp {

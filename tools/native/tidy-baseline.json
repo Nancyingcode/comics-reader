@@ -1,0 +1,14 @@
+{
+  "app/src/main/cpp/super_resolution.cpp": [
+    "bugprone-implicit-widening-of-multiplication-result:33:            const auto* pixel = row + sourceX * kPixelBytes;",
+    "bugprone-narrowing-conversions:22:            *red++ = pixel[0] * toUnitRange;",
+    "bugprone-narrowing-conversions:24:            *green++ = pixel[1] * toUnitRange;",
+    "bugprone-narrowing-conversions:23:            *blue++ = pixel[2] * toUnitRange;",
+    "bugprone-incorrect-roundings:33:    return static_cast<uint8_t>(bounded + 0.5f);",
+    "bugprone-implicit-widening-of-multiplication-result:27:            auto* pixel = row + targetX * kPixelBytes;",
+    "bugprone-narrowing-conversions:23:    const int width = source.info.width;",
+    "bugprone-narrowing-conversions:24:    const int height = source.info.height;",
+    "bugprone-narrowing-conversions:35:    const int destinationHeight = destination.info.height / kScale;",
+    "bugprone-easily-swappable-parameters:5:    jobject source,"
+  ]
+}

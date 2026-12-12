@@ -1,0 +1,95 @@
+name: Android checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      HUSKY: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.17.0'
+      - name: Select checks from the merge result
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # 只有已通过完整检查的主线提交才可复用。查询失败时保留全部检查。
+          if [[ -n "$BASE" && "$(git rev-parse HEAD^1)" == "$BASE" ]] &&
+             git diff --quiet "$BASE" HEAD -- .github/workflows tools/quality &&
+             [[ "$(gh run list --workflow android-checks.yml --branch main --event push --commit "$BASE" --status success --limit 1 --json databaseId --jq length)" == 1 ]]; then
+            unset GH_TOKEN
+            node tools/quality/scripts/ci-scope.mjs "$BASE" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: tools/quality/package.json
+      - run: pnpm --dir tools/quality install --frozen-lockfile
+      - name: Check new commit messages
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        env:
+          FROM: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TO: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [[ "$FROM" =~ ^0+$ ]]; then
+            git log -1 --format=%B "$TO" | pnpm --dir tools/quality run commitlint
+          else
+            pnpm --dir tools/quality run commitlint --from "$FROM" --to "$TO" --verbose
+          fi
+      - run: shellcheck -s sh .husky/pre-commit .husky/commit-msg
+      - run: pnpm --dir tools/quality run lint
+      - run: pnpm --dir tools/quality test
+      - uses: actions/setup-java@v4
+        if: steps.scope.outputs.android != 'skip'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.scope.outputs.android != 'skip'
+      - name: Install SDK and NDK
+        if: steps.scope.outputs.android != 'skip'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.1.12297006' 'cmake;3.22.1'
+      - name: Check JVM code, Android Lint, tests and debug build
+        if: steps.scope.outputs.android != 'skip'
+        run: ./gradlew qualityCheck :app:testDebugUnitTest :app:assembleDebug --continue
+      - name: Check Room schemas including untracked versions
+        if: steps.scope.outputs.android != 'skip'
+        run: |
+          git status --short -- app/schemas
+          test -z "$(git status --porcelain -- app/schemas)"
+      - name: Check native code across all ABIs
+        if: steps.scope.outputs.native != 'skip'
+        run: node tools/native/check.mjs --check
+      - name: Build Tinker tooling
+        if: steps.scope.outputs.tinker != 'skip'
+        run: ./gradlew -p tools/tinker build
+      - name: Check unsigned release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        run: ./gradlew :app:lintRelease :app:assembleRelease
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: quality-reports
+          path: |
+            build/reports/quality
+            app/build/reports/lint-results-*.xml
+            app/build/test-results/testDebugUnitTest/*.xml

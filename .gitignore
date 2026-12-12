@@ -3,6 +3,8 @@
 .idea/
 **/build/
 /app/.cxx/
+/tools/quality/node_modules/
+/tools/quality/.pnpm-store/
 local.properties
 work/
 /outputs/*

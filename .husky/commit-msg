@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+config=tools/quality/commitlint.config.mjs
+changed=$(git --no-optional-locks ls-files --modified --others -- .husky/commit-msg "$config" tools/quality/package.json)
+if [ -n "$changed" ]; then
+  printf '提交信息规则与暂存区不一致，请先处理以下文件：\n%s\n' "$changed" >&2
+  exit 1
+fi
+exec node tools/quality/node_modules/@commitlint/cli/cli.js --cwd . --config "$config" --edit "$1"

@@ -1,0 +1,14 @@
+BasedOnStyle: LLVM
+Standard: c++17
+IndentWidth: 4
+ContinuationIndentWidth: 4
+AccessModifierOffset: -4
+PointerAlignment: Left
+ColumnLimit: 120
+SortIncludes: Never
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AlignAfterOpenBracket: BlockIndent
+AlignOperands: DontAlign
+BinPackParameters: false
+BreakBeforeBinaryOperators: None
+LineEnding: LF
