@@ -268,30 +268,30 @@ internal fun ReaderScreen(
                 }
                 val viewport = remember(content, pages, appliedSizes, width, height, fitFullPage) {
                     val previous = Snapshot.withoutReadObservation { position.viewport }
-                    val sharedList = previous?.takeIf { it.matchesViewport(width, height, fitFullPage) &&
-                        it.measuredPages == appliedSizes }?.listState
+                    val anchor = Snapshot.withoutReadObservation { previous?.readingAnchor() }
+                        ?: position.initialAnchor.forReaderOpening(fitFullPage)
+                    val sharedList = previous?.takeIf {
+                        it.matchesViewport(width, height, fitFullPage) &&
+                            anchor.canKeepPageOffset(fitFullPage, it.measuredPages, appliedSizes)
+                    }?.listState
                     val layout = ReaderLayout(pages, width, height, fitFullPage)
-                    val requestedAnchor = Snapshot.withoutReadObservation { previous?.readingAnchor() } ?: position.initialAnchor
-                    val anchorChapter = content.byPage[requestedAnchor.pageId]?.chapter?.chapter
-                    val restoresChapterEnd = requestedAnchor.fraction == 1.0 && anchorChapter?.pages?.last()?.id == requestedAnchor.pageId
-                    val viewportAnchor = when {
-                        restoresChapterEnd -> {
-                            val chapterLayout = ReaderLayout(
-                                anchorChapter.pages.map { it.withReaderDimensions(appliedSizes, width, height) },
-                                width, height, fitFullPage,
-                            )
-                            chapterLayout.atProgress(1.0).anchor
-                        }
-                        fitFullPage && sharedList == null -> requestedAnchor.copy(fraction = 0.0)
-                        else -> requestedAnchor
+                    val anchorChapter = content.byPage[anchor.pageId]?.chapter?.chapter
+                    val restoresChapterEnd = anchor.fraction == 1.0 && anchorChapter?.pages?.last()?.id == anchor.pageId
+                    val viewportAnchor = if (restoresChapterEnd) {
+                        val chapterLayout = ReaderLayout(
+                            anchorChapter.pages.map { it.withReaderDimensions(appliedSizes, width, height) },
+                            width, height, fitFullPage,
+                        )
+                        chapterLayout.atProgress(1.0).anchor
+                    } else {
+                        anchor
                     }
                     val start = layout.atAnchor(viewportAnchor)
-                    val restoredAnchor = if (fitFullPage && !restoresChapterEnd && sharedList == null) start.anchor else requestedAnchor
                     // 章节插入、移除时保留 LazyListState，按条带 key 维持手势、惯性和画面位置。
                     val frames = if (sharedList != null) previous.frames else if (fitFullPageWhenImmersive) {
                         ReaderTransitionFrames(position.viewport?.captureFrame())
                     } else null
-                    ReaderViewport(content, layout, fitFullPage, start, restoredAnchor, appliedSizes, frames, sharedList)
+                    ReaderViewport(content, layout, fitFullPage, start, anchor, appliedSizes, frames, sharedList)
                 }
                 SideEffect { position.viewport = viewport }
                 val currentViewport by rememberUpdatedState(viewport)
