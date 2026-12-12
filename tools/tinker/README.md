@@ -18,6 +18,10 @@
 
 ## 局域网正式直装渠道
 
-当前正式基线为 `io.github.kai.reader` 的 0.4.2（6）。渠道与 TINKER_ID 已写入仓库根目录的 `gradle.properties`。签名 APK 与登记清单位于 [0.4.2 归档](../../outputs/releases/0.4.2/baseline.json)。为该基线制作补丁时，保留归档中的原 APK、版本号、构建配置及签名。此前 0.4.1 使用本机 Android Debug 签名，为支持覆盖升级，0.4.2 Release 和针对它的后续补丁继续使用该密钥。
+当前正式基线为 `io.github.kai.reader` 的 0.4.3（7），TINKER_ID 为 `kai-reader-0.4.3-v7-lan-1`。为保留覆盖升级能力，Release APK 和补丁沿用旧版的本机 Android Debug 签名。已安装 [0.4.2 基线](../../outputs/releases/0.4.2/baseline.json) 的设备需要覆盖安装一次 0.4.3 才能使用 NSD。
 
-在平台仓库运行 `docker compose up -d --wait postgres`，再运行 `npm run start:lan`。电脑和阅读器接入同一支持 mDNS 的局域网时，阅读器可通过 `kai-reader-ota.local:8443` 查询更新。电脑须保持开机且平台服务运行。电脑浏览器打开 [本机管理后台](http://127.0.0.1:3100/admin)，选择“开卷漫画阅读器 → 开卷 → 生产 → 正式直装 → 原生基线”，在 Tinker 区选择 `kai-reader-0.4.2-v6-lan-1` 发布补丁。Android 17 及以上首次查询时需允许本地网络访问。
+制作补丁 2 时使用 [0.4.3 登记清单](../../outputs/releases/0.4.3/baseline.json) 中的最终签名 APK。以清单的 `sourceBaseCommit` 为起点，在独立构建目录解开同目录的 `source-overlay.zip`，再将 [补丁 1 的 ReaderUpdates.kt](../../outputs/releases/0.4.3/patch-1/ReaderUpdates.kt) 放回 `app/src/main/java/io/github/kai/reader/`，叠加后续修改。该基线没有包含当时工作区未提交的重构。请核对清单中的 SHA-256，重新构建的同版本 APK 可能具有不同摘要。
+
+在平台仓库运行 `docker compose up -d --wait postgres`，更新代码后先运行 `npm run build`，再运行 `npm run start:lan`。电脑和阅读器需要处于同一支持 mDNS 多播的 IPv4 子网。阅读器通过 Android NSD 发现 `_kai-ota._tcp`，校验服务名、端口、TXT 版本、主机名和渠道后，仅用发现的地址连接原 HTTPS 域名 `kai-reader-ota.local:8443`。发现不可用时回退到系统解析。Android 17 及以上首次查询时需允许本地网络访问。
+
+电脑浏览器打开[本机管理后台](http://127.0.0.1:3100/admin)，选择“开卷漫画阅读器 → 开卷 → 生产 → 正式直装 → 原生基线”，按设备的 TINKER_ID 和 APK 摘要选择基线。参见 [PICO Neo 3 局域网验收](../../outputs/stage-nsd-validation/验收记录.md)。

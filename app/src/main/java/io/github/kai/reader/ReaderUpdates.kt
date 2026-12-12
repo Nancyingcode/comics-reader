@@ -73,17 +73,17 @@ internal object ReaderUpdates {
             .addQueryParameter("tinkerId", ShareTinkerInternals.getManifestTinkerID(app))
             .addQueryParameter("apkSha256", apkHash)
             .addQueryParameter("certSha256", certificate.toByteArray().inputStream().use { digest(it) })
-        tinker.tinkerLoadResultIfPresent?.takeIf { it.loadCode == 0 }?.currentVersion?.let {
-            url.addQueryParameter("currentPatch", it)
-        }
-        val update = http.newCall(Request.Builder().url(url.build()).build()).execute().use {
+        val currentPatch = tinker.tinkerLoadResultIfPresent?.takeIf { it.loadCode == 0 }?.currentVersion
+        if (currentPatch != null) url.addQueryParameter("currentPatch", currentPatch)
+        val client = http.withOtaDiscovery(app, query)
+        val update = client.newCall(Request.Builder().url(url.build()).build()).execute().use {
             check(it.isSuccessful) { "查询服务返回 HTTP " + it.code }
             val source = it.body.source()
             require(!source.request(32 * 1024L + 1)) { "查询响应过大" }
             JSONObject(source.readUtf8())
         }
         if (!update.getBoolean("updateAvailable")) {
-            message.value = "当前宿主没有可用补丁"
+            message.value = if (currentPatch != null) "当前补丁已是最新" else "当前宿主没有可用补丁"
             return
         }
         val size = update.getLong("bytes")
@@ -96,7 +96,7 @@ internal object ReaderUpdates {
         val temp = File(folder, "download.part")
         message.value = "正在下载补丁 " + update.getInt("version")
         try {
-            http.newCall(Request.Builder().url(download).build()).execute().use { response ->
+            client.newCall(Request.Builder().url(download).build()).execute().use { response ->
                 check(response.isSuccessful) { "下载服务返回 HTTP " + response.code }
                 val actual = temp.outputStream().use { digest(response.body.byteStream(), it, size) }
                 require(temp.length() == size && actual == sha) { "补丁摘要或长度不匹配" }

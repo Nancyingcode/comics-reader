@@ -17,6 +17,7 @@
 - [本地连续阅读](../outputs/stage1-android-validation/验收记录.md)、[书库与压缩包](../outputs/stage2-android-validation/验收记录.md)、[远程与离线](../outputs/stage3-android-validation/验收记录.md)
 - [远程按页读取](../outputs/stage4-android-validation/验收记录.md)、[平板验收](../outputs/stage4-tablet-validation/验收记录.md)、[超分复测](../outputs/stage4-super-resolution-validation/验收记录.md)、[PICO Neo3](../outputs/neo3-validation/验收记录.md)
 - [Tinker 隔离宿主](../outputs/stage-tinker-validation/验收记录.md)、[Tinker 平台联调](../outputs/stage-tinker-platform-validation/验收记录.md)
+- [PICO Neo 3 通过 NSD 发现局域网正式渠道](../outputs/stage-nsd-validation/验收记录.md)
 
 验收记录随仓库保存。文中的 APK、截图、日志和发布清单等本地产物位于 `outputs/` 或 `work/`，新克隆的工作区通常不包含这些文件。
 

@@ -26,8 +26,8 @@ android {
         applicationId = "io.github.kai.reader"
         minSdk = 26
         targetSdk = 37
-        versionCode = 6
-        versionName = "0.4.2"
+        versionCode = 7
+        versionName = "0.4.3"
         manifestPlaceholders["kaiTinkerId"] = otaBaseline.ifEmpty { "unconfigured" }
         resValue("string", "kai_ota_query_url", otaEndpoint)
         ndk {
